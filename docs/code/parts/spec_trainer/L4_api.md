@@ -33,12 +33,18 @@
   分组早停；保存每折模型、OOF 分数、best iteration，以及每个成员模型在自身
   outer-OOF 上得到的 FPR5/FPR10 校准阈值。两个 predefined 参数用于严格配对
   实验，传入时会校验折号完整性和 group 不跨折。
+  使用真实 neg20 或逐成员银标签扩增时，还必须传入 `external_test`；
+  公共接口会复核真实训练/测试的样本身份、关联组和完整关系图，拒绝跨集合
+  泄漏。真实 neg20 也与实际外部测试集核验，不能用空表代替该检查。
 - `predict_ensemble(model_paths, X)`：返回成员 trust score 均值；DataFrame
   输入会严格验证列名及顺序。
 - `evaluate_cross_test(..., fold_metrics=None, return_details=False)`：连续
   ensemble 分数用于 ROC-AUC/error PR-AUC；外部标签重选工作点明确标记为
   retrospective oracle。传入 fold calibration 时，锁定判定采用逐成员阈值和
   多数投票，不把单模型 OOF 阈值应用到平均分数。
+  所有利用外部标签重新选择阈值的结果（含成员、来源分层与成员汇总）统一
+  位于 `retrospective_test_working_points` 下，并标记 `oracle=true`、
+  `deployable=false`；正式判定继续读取 `operating_points.*.external_ensemble`。
 - `main(argv=None)`：默认拒绝覆盖已有 bundle；`--overwrite` 显式允许重跑。
   原子写入 JSON、suspects、OOF/test 逐样本分数；JSON 还记录缺失模式、来源
   分层指标、sequence overlap、每折迭代数、配置/Git/依赖/input fingerprint。

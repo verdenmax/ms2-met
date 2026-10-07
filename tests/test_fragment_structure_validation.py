@@ -257,3 +257,47 @@ def test_full_formal_trainer_and_summary_smoke(tmp_path, monkeypatch):
     bad.to_csv(path, index=False)
     with pytest.raises(ValueError):
         validation.summarize_bundle(root)
+
+
+def test_common_job_validator_rejects_corrupt_or_unhashed_training_artifacts(tmp_path):
+    pytest.importorskip('lightgbm')
+    from tools.spec_trainer.src import cv_train
+    root = tmp_path/'bundle'
+    validation.build_bundle(**inputs(tmp_path), output_root=root)
+    job = json.loads((root/'protocol.json').read_text())['jobs'][0]
+    cv_train.main(['--config', str(root/job['config']), '--name', 'integrity_regression',
+                   '--logpath', str(tmp_path/'integrity_regression.log')])
+    validation._validate_completed_job(root, job)
+    result_path = root/job['result_dir']/'training.cv.json'
+    original_result = result_path.read_bytes()
+    result = json.loads(original_result)
+    artifacts = [Path(p) for p in result['model_paths']]
+    artifacts.extend(root/job['result_dir']/f'training.cv.{suffix}'
+                     for suffix in ('oof.csv', 'test_scores.csv', 'suspects.csv'))
+    for artifact in artifacts:
+        original = artifact.read_bytes()
+        for corrupt in (True, False):
+            if corrupt:
+                artifact.write_text('invalid model or predictions\n')
+            else:
+                artifact.unlink()
+            try:
+                with pytest.raises(ValueError, match='artifacts changed or missing checksums'):
+                    validation._validate_completed_job(root, job)
+            finally:
+                artifact.write_bytes(original)
+    for coverage in ('none', 'partial', 'extra'):
+        modified = json.loads(original_result)
+        if coverage == 'none':
+            modified.pop('artifact_sha256')
+        elif coverage == 'partial':
+            modified['artifact_sha256'].pop(str(artifacts[0]))
+        else:
+            modified['artifact_sha256'][str(root/'unrelated.txt')] = 'unrecognised'
+        result_path.write_text(json.dumps(modified))
+        try:
+            with pytest.raises(ValueError, match='artifacts changed or missing checksums'):
+                validation._validate_completed_job(root, job)
+        finally:
+            result_path.write_bytes(original_result)
+    validation._validate_completed_job(root, job)

@@ -192,6 +192,14 @@ def test_r_extraction_cannot_resume_a_qds_only_output(tmp_path):
     audit=json.loads((root/'structure_extraction.json').read_text())
     audit.update(status='complete',input_code_sha256=extract._extraction_fingerprints(source),
                  run_config_sha256=extract._sha256(config),features_sha256=extract._sha256(features))
+    accounting = {'schema': 'extraction_accounting_v1', 'status': 'complete',
+                  'n_output': 1, 'n_scheduled': 1, 'n_accounted': 1,
+                  'n_successful_before_postfilter': 1, 'n_failed_or_unreturned': 0,
+                  'n_skipped_unknown_raw': 0, 'n_filtered_heavy_out_of_range': 0,
+                  'pool_broken': False}
+    sidecar = root/'features.csv.extraction_audit.json'
+    sidecar.write_text(json.dumps(accounting))
+    audit.update(n_rows=1, producer_accounting_sha256=extract._sha256(sidecar))
     (root/'structure_extraction.json').write_text(json.dumps(audit))
     assert extract.verify_completed_run(source,root,reliability=True)['include_reliability']
     with pytest.raises(ValueError,match='frozen inputs'):

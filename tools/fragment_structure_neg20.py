@@ -18,6 +18,7 @@ import pandas as pd
 import yaml
 
 from tools import fragment_structure_validation as reference
+from tools.extraction_integrity import reject_partial_extraction
 from tools.counterfactual_effectiveness import (
     _assign_sample_ids, _atomic_csv, _atomic_json, _load_pooled_predictions,
     _locked_vote_metrics, _model_metrics, _prepare_real, _provenance, _sha256,
@@ -161,6 +162,7 @@ def member_augmentation_audits(train, extra, cfg):
 
 
 def build_bundle(reference_root, features, output_root, *, bootstrap_reps=1000):
+    reject_partial_extraction(features)
     source, root, features = map(lambda p: Path(p).resolve(), (reference_root, output_root, features))
     if root.exists():
         raise FileExistsError(f'refusing to overwrite neg20 experiment: {root}')

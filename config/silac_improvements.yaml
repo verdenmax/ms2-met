@@ -1,0 +1,23 @@
+schema: silac_improvements_v1
+# All relative paths are relative to the repository, including INI inputs.
+output_root: runs/silac-improvements-20261004
+inputs:
+  source_features: runs/baseline_2da_clean/features.csv
+  outer_manifest: runs/spec_trainer/counterfactual-2da-real-q01-effectiveness/outer_fold_manifest.csv
+  q01_extraction_config: runs/baseline_2da_clean/config.ini
+  neg20_extraction_config: runs/baseline_2da_neg20/config.ini
+  candidate_extraction_config: runs/counterfactual_2da_label_dev_train/config.ini
+  candidate_manifest: datasets/counterfactual/2da/label_dev_train_counterfactual_manifest.tsv
+structure_config: config/fragment_structure_validation.yaml
+mining_config: config/counterfactual_mining.yaml
+generation:
+  # false: reuse existing generated PSMs/manifest, true: generate C/K/L into
+  # output_root/generated using copies of these recipes. Originals stay intact.
+  enabled: false
+  parent_config: config/counterfactual/2da_label_dev_train.parents.ini
+  negative_config: config/counterfactual/2da_label_dev_train.negatives.ini
+# For neg20/reliability/new studies; structure keeps its own frozen design's
+# analysis.bootstrap_reps in structure_config.
+bootstrap_reps: 1000
+error_weight: balanced
+synthetic_weight: 1.0

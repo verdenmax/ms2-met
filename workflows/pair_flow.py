@@ -2,6 +2,9 @@ import configparser
 import copy
 import logging
 import os
+import json
+from pathlib import Path
+import uuid
 import pandas as pd
 from collections import defaultdict
 from itertools import combinations
@@ -361,6 +364,7 @@ class PairFlow:
 
         # NOTE: 保存结果
         ans_df = pd.DataFrame(ans)
+        n_hor_pos = n_hor_neg = 0
 
         # Post-extraction filter: drop heavy-out-of-range PSMs (both classes).
         # heavy_out_of_range is only known after XIC extraction, so this can't
@@ -380,35 +384,51 @@ class PairFlow:
             ConfigKeys.GENERAL, ConfigKeys.RESULT_FILE,
             fallback="result.csv"))
 
-        result_dir = os.path.dirname(result_file)
-        if result_dir:
-            os.makedirs(result_dir, exist_ok=True)
+        # Publish with PARTIAL_INCOMPLETE present until both CSV and accounting
+        # are durable. Per-item errors and unknown raws are failures too, not
+        # ordinary heavy-out-of-range filtering.
+        self._publish_results(ans_df, result_file, {
+            'n_scheduled': len(tasks),
+            'n_accounted': n_total_attempted,
+            'n_successful_before_postfilter': len(ans),
+            'n_failed_or_unreturned': n_total_errors,
+            'n_skipped_unknown_raw': n_skipped_unknown_raw,
+            'n_filtered_heavy_out_of_range': n_hor_pos + n_hor_neg,
+            'n_output': len(ans_df),
+            'pool_broken': pool_broken,
+        })
 
-        logging.info(f"保存结果文件 {result_file}")
-        ans_df.to_csv(result_file, sep=',', index=False)
-
-        # Bug #14/H2: 进程池崩溃时写一个 sidecar 标记，
-        # 让下游工具能检测到 CSV 是不完整的部分结果
-        if pool_broken:
-            marker = result_file + ".PARTIAL_INCOMPLETE"
-            try:
-                with open(marker, "w") as f:
-                    f.write(
-                        "WARNING: distribute() exited early due to "
-                        "BrokenProcessPool.\n"
-                        "This CSV contains only the batches that completed "
-                        "before the crash.\n"
-                        f"completed_psms={len(ans)}\n"
-                        f"attempted_psms={n_total_attempted}\n"
-                        f"errors_within_completed_batches={n_total_errors}\n"
-                    )
-                logging.error(
-                    f"!!! 结果不完整 — sidecar 标记已写入 {marker} "
-                    f"(完成 {len(ans)} / 尝试 {n_total_attempted} PSM)"
-                )
-            except Exception as e:
-                logging.error(
-                    f"无法写入 PARTIAL_INCOMPLETE 标记 {marker}: {e}")
+    @staticmethod
+    def _publish_results(frame, result_file, accounting):
+        result = Path(result_file)
+        result.parent.mkdir(parents=True, exist_ok=True)
+        marker = result.with_name(result.name + '.PARTIAL_INCOMPLETE')
+        marker.write_text('Extraction publication is incomplete; do not consume this CSV.\n')
+        complete = (not accounting['pool_broken']
+                    and accounting['n_failed_or_unreturned'] == 0
+                    and accounting['n_skipped_unknown_raw'] == 0
+                    and accounting['n_scheduled'] == accounting['n_accounted']
+                    and accounting['n_successful_before_postfilter']
+                        + accounting['n_failed_or_unreturned'] == accounting['n_scheduled']
+                    and accounting['n_output'] + accounting['n_filtered_heavy_out_of_range']
+                        == accounting['n_successful_before_postfilter'])
+        audit = {'schema': 'extraction_accounting_v1', **accounting,
+                 'status': 'complete' if complete else 'incomplete',
+                 'count_unit': 'PSM for feature_type=0; pair task for feature_type=1/2',
+                 'note': 'Scheduled tasks include failed/unreturned work; actual worker attempts '
+                         'cannot be observed after process failure.'}
+        temporary = result.with_name(f'.{result.name}.{uuid.uuid4().hex}.tmp')
+        frame.to_csv(temporary, sep=',', index=False)
+        os.replace(temporary, result)
+        sidecar = result.with_name(result.name + '.extraction_audit.json')
+        temporary = sidecar.with_name(f'.{sidecar.name}.{uuid.uuid4().hex}.tmp')
+        temporary.write_text(json.dumps(audit, indent=2)+'\n')
+        os.replace(temporary, sidecar)
+        if not complete:
+            marker.write_text(json.dumps(audit, indent=2)+'\n')
+            raise RuntimeError(f'incomplete feature extraction: {result}; see {sidecar}')
+        marker.unlink()
+        logging.info('保存完整结果文件 %s (%d rows)', result, len(frame))
 
     @staticmethod
     def _collect_batch_results(future_to_size, progress=None, task_id=None):
@@ -422,7 +442,9 @@ class PairFlow:
         """
         ans = []
         n_total_errors = 0
-        n_total_attempted = 0
+        # Total scheduled work remains in the denominator after pool failure;
+        # unreturned rows become failures rather than silently disappearing.
+        n_total_attempted = sum(future_to_size.values())
         pool_broken = False
         for future in as_completed(future_to_size):
             if progress is not None and task_id is not None:
@@ -432,13 +454,14 @@ class PairFlow:
                 result = future.result()
                 if isinstance(result, tuple) and len(result) == 2:
                     batch_results, batch_errors = result
-                    ans.extend(batch_results)
-                    n_total_errors += batch_errors
-                    n_total_attempted += len(batch_results) + batch_errors
                 else:
                     # Backward-compat fallback (list return)
-                    ans.extend(result)
-                    n_total_attempted += len(result)
+                    batch_results, batch_errors = result, 0
+                if (not isinstance(batch_errors, int) or batch_errors < 0
+                        or len(batch_results) + batch_errors > chunk_size):
+                    raise ValueError('batch returned inconsistent success/error counts')
+                ans.extend(batch_results)
+                n_total_errors += chunk_size - len(batch_results)
             except BrokenProcessPool:
                 logging.error(
                     "进程池崩溃（可能内存不足），尝试减少 workers 数量或数据量")
@@ -448,7 +471,7 @@ class PairFlow:
                 logging.error(
                     f"批次处理异常，丢失 {chunk_size} 个 PSM: {e}")
                 n_total_errors += chunk_size
-                n_total_attempted += chunk_size
+        n_total_errors += n_total_attempted - len(ans) - n_total_errors
         return ans, n_total_errors, n_total_attempted, pool_broken
 
     def run(self) -> None:

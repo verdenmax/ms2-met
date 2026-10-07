@@ -81,6 +81,16 @@ RELIABILITY_FEATURES ?= $(RELIABILITY_OUTPUT)/features.csv
 RELIABILITY_REFERENCE ?= $(NEG20_STRUCTURE_ROOT)
 RELIABILITY_ROOT ?= $(CV_OUTPUT_ROOT)/single-peptide-reliability-ablation
 RELIABILITY_BOOTSTRAPS ?= 1000
+MINING_REFERENCE ?= $(NEG20_STRUCTURE_ROOT)
+MINING_CONFIG ?= config/counterfactual_mining.yaml
+MINING_MANIFEST ?= datasets/counterfactual/2da/label_dev_train_counterfactual_manifest.tsv
+MINING_FEATURE_CONFIG ?= $(COUNTERFACTUAL_2DA_FEATURE_CONFIG)
+MINING_FEATURE_OUTPUT ?= runs/counterfactual_2da_structure_mining
+MINING_FEATURES ?= $(MINING_FEATURE_OUTPUT)/features.csv
+MINING_ROOT ?= $(CV_OUTPUT_ROOT)/counterfactual-2da-mining
+MINING_PREFLIGHT_ROOT ?= $(MINING_ROOT)-preflight
+# Optional: --outer-fold 0 --member 0 for a single-member smoke run.
+MINING_MEMBER_ARGS ?=
 
 # 一键过滤现有 features.csv 的目标范围（可命令行覆盖，如 runs_new/...）
 # 例：make filter FILTER_GLOB='runs_new/baseline_*/features.csv'
@@ -326,6 +336,8 @@ help:
 	@echo "  make counterfactual-2da-effectiveness       5 折真实 q01 测试：M-Real 对比加入 C/K/L/All"
 	@echo "  make counterfactual-2da-effectiveness-build 仅冻结 5 个外层 connected-group 折"
 	@echo "  make counterfactual-2da-effectiveness-train 训练 5 折 × 5 模型"
+	@echo "  make silac-plan / silac-preflight  查看 SILAC 改进计划及缺失输入（只读）"
+	@echo "  make silac-run / silac-status      运行/续跑完整特征与负样本实验；查看状态"
 	@echo ""
 	@echo "  注：extract-* 仅在对应 extract_*.ini 存在时可用。"
 	@echo "      5th / normal 的 ini 默认未提供，features.csv 须外部生成。"
@@ -416,6 +428,38 @@ help:
 	@echo "  normal-neg20-> $(JSON_NORMAL_NEG20)"
 
 # ---------------- Counterfactual 2Da pilot ----------------
+
+.PHONY: counterfactual-2da-mining counterfactual-2da-mining-features counterfactual-2da-mining-audit counterfactual-2da-mining-mine counterfactual-2da-mining-verify counterfactual-2da-mining-preflight
+
+# Sequential even under make -j. Reuse the existing generation snapshot;
+# never regenerate parents/candidates or change frozen experimental splits.
+counterfactual-2da-mining:
+	$(PY) -m tools.counterfactual_mining check-reference --reference-root "$(MINING_REFERENCE)"
+	$(MAKE) counterfactual-2da-mining-features
+	$(PY) -m tools.counterfactual_mining run \
+		--reference-root "$(MINING_REFERENCE)" --features "$(MINING_FEATURES)" \
+		--manifest "$(MINING_MANIFEST)" --config "$(MINING_CONFIG)" \
+		--output-root "$(MINING_ROOT)" $(MINING_MEMBER_ARGS)
+
+counterfactual-2da-mining-features:
+	$(PY) -m tools.extract_fragment_structure --config "$(MINING_FEATURE_CONFIG)" \
+		--output-dir "$(MINING_FEATURE_OUTPUT)" --resume
+
+counterfactual-2da-mining-audit:
+	$(PY) -m tools.counterfactual_mining audit \
+		--reference-root "$(MINING_REFERENCE)" --features "$(MINING_FEATURES)" \
+		--manifest "$(MINING_MANIFEST)" --config "$(MINING_CONFIG)" --output-root "$(MINING_ROOT)"
+
+counterfactual-2da-mining-mine:
+	$(PY) -m tools.counterfactual_mining mine --output-root "$(MINING_ROOT)" $(MINING_MEMBER_ARGS)
+
+counterfactual-2da-mining-verify:
+	$(PY) -m tools.counterfactual_mining verify --output-root "$(MINING_ROOT)"
+
+counterfactual-2da-mining-preflight:
+	$(PY) -m tools.counterfactual_mining preflight \
+		--reference-root "$(MINING_REFERENCE)" --features "$(COUNTERFACTUAL_2DA_FEATURES)" \
+		--manifest "$(MINING_MANIFEST)" --config "$(MINING_CONFIG)" --output-root "$(MINING_PREFLIGHT_ROOT)"
 
 counterfactual-2da-parents: $(COUNTERFACTUAL_2DA_PARENT_CONFIG)
 	$(call BANNER,counterfactual parents)
@@ -1799,3 +1843,28 @@ clean:
 	rm -f c13_mix.csv
 	rm -f *.cache
 	rm -f *fake.mgf
+
+# Frozen SILAC feature / negative-generation / evaluation experiments.
+SILAC_IMPROVEMENTS_CONFIG ?= config/silac_improvements.yaml
+SILAC_STAGE_ARGS ?=
+.PHONY: silac-plan silac-preflight silac-run silac-status silac-verify silac-test
+silac-plan:
+	$(PY) -m tools.silac_improvements plan --config $(SILAC_IMPROVEMENTS_CONFIG) $(SILAC_STAGE_ARGS)
+silac-preflight:
+	$(PY) -m tools.silac_improvements preflight --config $(SILAC_IMPROVEMENTS_CONFIG) $(SILAC_STAGE_ARGS)
+silac-run:
+	$(PY) -m tools.silac_improvements run --config $(SILAC_IMPROVEMENTS_CONFIG) $(SILAC_STAGE_ARGS)
+silac-status:
+	$(PY) -m tools.silac_improvements status --config $(SILAC_IMPROVEMENTS_CONFIG) $(SILAC_STAGE_ARGS)
+silac-verify:
+	$(PY) -m tools.silac_improvements verify --config $(SILAC_IMPROVEMENTS_CONFIG) $(SILAC_STAGE_ARGS)
+silac-test:
+	$(PY) -c 'import lightgbm, numpy, pandas, pyteomics, pytest, sklearn, yaml'
+	OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 $(PY) -m pytest -q \
+		tests/test_silac_improvements.py tests/test_silac_readiness.py \
+		tests/test_silac_negative_validation.py tests/test_counterfactual_mining.py \
+		tests/test_counterfactual_negatives.py tests/test_counterfactual_lplus.py \
+		tests/test_fragment_structure_validation.py tests/test_training_resume_lock.py \
+		tests/test_fragment_structure_neg20.py tests/test_fragment_reliability_ablation.py \
+		tests/test_extraction_integrity_resume.py tests/test_extraction_consumer_integrity.py \
+		tests/test_cv_train.py tests/test_cv_training_contracts.py tests/test_cv_core.py

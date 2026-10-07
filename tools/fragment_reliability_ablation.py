@@ -19,6 +19,7 @@ import yaml
 
 from tools import fragment_structure_neg20 as neg20
 from tools import fragment_structure_validation as reference
+from tools.extraction_integrity import reject_partial_extraction
 from tools.counterfactual_effectiveness import (
     _assign_sample_ids, _atomic_csv, _atomic_json, _load_pooled_predictions,
     _model_metrics, _prepare_real, _provenance, _sha256, verify_effectiveness_bundle,
@@ -139,6 +140,7 @@ def _append_reliability(frame, current):
 
 
 def build_bundle(reference_root, features, output_root, *, bootstrap_reps=1000):
+    reject_partial_extraction(features)
     source, features, root = map(lambda p: Path(p).resolve(), (reference_root, features, output_root))
     if root.exists():
         raise FileExistsError(f'refusing to overwrite R experiment: {root}')

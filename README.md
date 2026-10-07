@@ -7,6 +7,9 @@
 📖 **可视化使用说明 / Visual usage guide:** open [`docs/usage.html`](docs/usage.html)
 （顶部可切换 **A 终端风 / C 科研风** 两种风格 · toggle between Terminal / Science themes）
 
+SILAC 的 Q/D/S、R、负样本挖掘与冻结评价统一入口：
+[`docs/silac-improvements.md`](docs/silac-improvements.md)；无真实数据时可运行 `make silac-test`，数据就绪后依次使用 `make silac-preflight`、`make silac-run`、`make silac-verify` 检查、运行或续跑、验收。
+
 ---
 
 ## 这是什么 / What is it

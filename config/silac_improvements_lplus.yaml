@@ -1,0 +1,20 @@
+schema: silac_improvements_v1
+# Independent snapshot: never resume a baseline run with the L+ recipe.
+output_root: runs/silac-improvements-lplus-pilot
+inputs:
+  source_features: runs/baseline_2da_clean/features.csv
+  outer_manifest: runs/spec_trainer/counterfactual-2da-real-q01-effectiveness/outer_fold_manifest.csv
+  q01_extraction_config: runs/baseline_2da_clean/config.ini
+  neg20_extraction_config: runs/baseline_2da_neg20/config.ini
+  candidate_extraction_config: runs/counterfactual_2da_label_dev_train/config.ini
+  # With generation enabled, the DAG uses its own generated manifest.
+  candidate_manifest: datasets/counterfactual/2da/label_dev_train_lplus_manifest.tsv
+structure_config: config/fragment_structure_validation.yaml
+mining_config: config/counterfactual_mining.yaml
+generation:
+  enabled: true
+  parent_config: config/counterfactual/2da_label_dev_train.parents.ini
+  negative_config: config/counterfactual/2da_label_dev_train.lplus.negatives.ini
+bootstrap_reps: 1000
+error_weight: balanced
+synthetic_weight: 1.0

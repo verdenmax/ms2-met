@@ -1,6 +1,10 @@
 import lightgbm as lgb
 import os
 from .base_model import BaseModel
+if __package__ == 'models':
+    from fit_policy import early_stopping_evaluator
+else:
+    from ..fit_policy import early_stopping_evaluator
 
 
 class LGBModel(BaseModel):
@@ -10,9 +14,9 @@ class LGBModel(BaseModel):
         self.training_params = training_params
         self.model = None
 
-    def fit(self, X_train, y_train, X_val=None, y_val=None):
+    def fit(self, X_train, y_train, X_val=None, y_val=None, sample_weight=None):
         train_data = lgb.Dataset(
-            X_train, label=y_train, feature_name=self.feature_names)
+            X_train, label=y_train, weight=sample_weight, feature_name=self.feature_names)
         valid_sets = []
         valid_names = []
 
@@ -24,23 +28,29 @@ class LGBModel(BaseModel):
             valid_sets = [val_data]
             valid_names = ['valid']
 
+        stopping_metric = self.training_params.get('early_stopping_metric', 'configured')
+        evaluator = early_stopping_evaluator(stopping_metric)
+        params = dict(self.model_params)
+        if stopping_metric != 'configured':
+            params['metric'] = 'auc' if stopping_metric == 'auc' else 'None'
         callbacks = [
             # 早停机制
             lgb.early_stopping(
                 stopping_rounds=self.training_params['early_stopping_rounds'],
-                first_metric_only=self.training_params.get(
-                    'early_stopping_first_metric_only', False)),
+                first_metric_only=(stopping_metric != 'configured' or self.training_params.get(
+                    'early_stopping_first_metric_only', False))),
             # 每 100 轮输出一次日志
             lgb.log_evaluation(100)
         ]
 
         self.model = lgb.train(
-            params=self.model_params,
+            params=params,
             train_set=train_data,
             num_boost_round=self.training_params['num_boost_round'],  # 训练轮数
             valid_sets=valid_sets,
             valid_names=valid_names,
-            callbacks=callbacks
+            callbacks=callbacks,
+            feval=evaluator,
         )
 
     def predict_proba(self, X):

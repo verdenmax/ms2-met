@@ -16,6 +16,10 @@ local de novo: it replaces an internal short mass gap with a different,
 mass-compatible residue string.  It does not claim to use observed fragment
 anchors yet; real light/heavy feature extraction and later hardness mining
 decide whether the proposal is useful.
+
+Optional ``label_preserving_overlap`` (L+) preserves SILAC K/R counts and
+ranks a bounded valid pool by light/heavy theoretical fragment overlap.
+It shares L's silver-label status; superiority requires real-data evaluation.
 """
 from __future__ import annotations
 
@@ -66,6 +70,8 @@ SOURCE_LOCAL_MASS_GAP = "synthetic_local_mass_gap"
 
 BUILD_SCHEMA = "counterfactual_negative_build_v1"
 LOCAL_PROPOSAL_SCHEMA = "local_mass_gap_v1"
+LOCAL_RANKED_SCHEMA = "local_mass_gap_label_preserving_ranked_v1"
+LOCAL_STRATEGIES = ("random_mass_gap", "label_preserving_overlap")
 PARENT_SAMPLING_SCHEMA = "stable_parent_sha256_rank_v1"
 
 
@@ -94,6 +100,8 @@ class CounterfactualConfig:
     exclude_modified: bool = True
     include_parent_positives: bool = True
     require_prepared_parents: bool = True
+    local_strategy: str = "random_mass_gap"
+    local_candidate_pool_size: int = 32
 
 
 @dataclass(frozen=True)
@@ -219,6 +227,27 @@ def _fragment_relationship(
         total += len(candidate_values)
     fraction = shared / total if total else 0.0
     return changed, shared, fraction
+
+
+def _heavy_fragment_relationship(
+    parent: str, candidate: str, tolerance: float, labeling: HeavyType,
+) -> tuple[int, int, float]:
+    """Ideal-label, singly charged b/y overlap; no measured spectra are used."""
+    panels = []
+    for sequence in (parent, candidate):
+        ions = _fragment_masses(sequence)
+        for ion_type in ('b', 'y'):
+            for index in range(1, len(sequence)):
+                fragment = sequence[:index] if ion_type == 'b' else sequence[-index:]
+                ions[ion_type][index-1] += get_heavy_increase_mass(fragment, labeling)
+        panels.append(ions)
+    changed = shared = total = 0
+    for ion_type in ('b', 'y'):
+        left, right = panels[0][ion_type], panels[1][ion_type]
+        changed += sum(abs(a-b) > tolerance for a, b in zip(left, right))
+        shared += _count_mass_matches(left, right, tolerance)
+        total += len(right)
+    return changed, shared, shared/total if total else 0.0
 
 
 def _kr_position_match(left: str, right: str) -> bool:
@@ -488,6 +517,10 @@ def _validate_config(cfg: CounterfactualConfig) -> None:
     if not cfg.exclude_modified:
         raise ValueError(
             "counterfactual_negative_build_v1 requires exclude_modified=true")
+    if not all(math.isfinite(value) for value in (
+            cfg.precursor_mass_tolerance_ppm, cfg.fragment_mass_tolerance_da,
+            cfg.local_min_shared_fragment_fraction)):
+        raise ValueError('mass tolerances and shared-fragment fraction must be finite')
     counts = (
         cfg.composition_shuffle_per_parent,
         cfg.kr_position_shuffle_per_parent,
@@ -515,6 +548,15 @@ def _validate_config(cfg: CounterfactualConfig) -> None:
     if cfg.local_min_segment_length > cfg.local_max_segment_length:
         raise ValueError(
             "local_min_segment_length cannot exceed local_max_segment_length")
+    if not 1 <= cfg.local_min_segment_length <= cfg.local_max_segment_length <= 4:
+        raise ValueError('local mass-gap segment length must be between 1 and 4')
+    if cfg.local_strategy not in LOCAL_STRATEGIES:
+        raise ValueError(f'local_strategy must be one of {LOCAL_STRATEGIES}')
+    if type(cfg.local_candidate_pool_size) is not int or cfg.local_candidate_pool_size < 1:
+        raise ValueError('local_candidate_pool_size must be a positive integer')
+    if (cfg.local_strategy == 'label_preserving_overlap'
+            and cfg.local_denovo_per_parent > cfg.local_candidate_pool_size):
+        raise ValueError('local_candidate_pool_size must cover local_denovo_per_parent')
 
 
 def _validate_runtime_options(
@@ -572,6 +614,61 @@ def _build_mass_gap_index(
     ))
 
 
+def _ranked_local_proposals(parent, target, contaminant, generated, cfg, index, rng):
+    """Bounded L+ search, ordered by the weaker light/heavy theoretical overlap.
+
+    Keep K and R counts exactly, eliminating the easy precursor-label-shift
+    mismatch. Validity/exclusion remain the same as L. This is a theoretical
+    stress-test design, not measured hardness and not independent error truth.
+    """
+    pool, seen, failures = [], set(generated), Counter()
+    sequence = str(parent._sequence).upper()
+    attempts = 0
+    for _ in range(cfg.max_attempts_per_source):
+        if len(pool) >= cfg.local_candidate_pool_size:
+            break
+        attempts += 1
+        proposal = _local_mass_gap_proposal(sequence, rng, index, cfg)
+        if proposal is None:
+            failures[f'{SOURCE_LOCAL_MASS_GAP}:no_proposal'] += 1
+            continue
+        key = li_normalize_sequence(proposal.sequence)
+        if key in seen:
+            failures[f'{SOURCE_LOCAL_MASS_GAP}:duplicate'] += 1
+            continue
+        seen.add(key)
+        if any(proposal.sequence.count(aa) != sequence.count(aa) for aa in 'KR'):
+            failures[f'{SOURCE_LOCAL_MASS_GAP}:label_counts_changed'] += 1
+            continue
+        metadata, reason = _proposal_validity(proposal, parent, target, contaminant, generated, cfg)
+        if reason is not None:
+            failures[f'{SOURCE_LOCAL_MASS_GAP}:{reason}'] += 1
+            continue
+        changed, shared, fraction = _heavy_fragment_relationship(
+            sequence, proposal.sequence, cfg.fragment_mass_tolerance_da, cfg.labeling)
+        if changed < cfg.min_changed_fragment_positions:
+            failures[f'{SOURCE_LOCAL_MASS_GAP}:insufficient_heavy_distinguishing_fragments'] += 1
+            continue
+        if fraction < cfg.local_min_shared_fragment_fraction:
+            failures[f'{SOURCE_LOCAL_MASS_GAP}:heavy_fragment_overlap'] += 1
+            continue
+        metadata.update(n_changed_heavy_fragment_positions=changed,
+                        n_shared_heavy_theoretical_fragments=shared,
+                        shared_heavy_theoretical_fragment_fraction=fraction,
+                        local_selection_score=min(metadata['shared_theoretical_fragment_fraction'], fraction))
+        pool.append((proposal, metadata))
+    # Seeded tie-breaking avoids introducing a sequence-lexicographic preference.
+    pool.sort(key=lambda item: (-item[1]['local_selection_score'],
+        _stable_id(cfg.seed, sequence, parent._raw_title, parent._charge,
+                   item[0].sequence, prefix='rank')))
+    for rank, (_, metadata) in enumerate(pool, start=1):
+        metadata.update(local_selection_rank=rank, local_valid_pool_size=len(pool),
+                        local_proposal_attempts=attempts,
+                        local_min_shared_fragment_fraction=cfg.local_min_shared_fragment_fraction,
+                        local_fragment_mass_tolerance_da=cfg.fragment_mass_tolerance_da)
+    return pool[:cfg.local_denovo_per_parent], failures
+
+
 def _generate_for_parent(
     parent: PSMInfo,
     target: TargetIndex,
@@ -594,19 +691,27 @@ def _generate_for_parent(
 
     for source, wanted in _source_counts(cfg).items():
         made = 0
-        for _ in range(cfg.max_attempts_per_source):
+        ranked = None
+        if wanted and source == SOURCE_LOCAL_MASS_GAP and cfg.local_strategy == 'label_preserving_overlap':
+            ranked, rejected = _ranked_local_proposals(
+                parent, target, contaminant, generated, cfg, mass_gap_index, rng)
+            failures.update(rejected)
+        for attempt in range(len(ranked) if ranked is not None else cfg.max_attempts_per_source):
             if made >= wanted:
                 break
-            proposal = _proposal_for_source(
-                source, parent_sequence, rng, mass_gap_index, cfg)
-            if proposal is None:
-                failures[f"{source}:no_proposal"] += 1
-                continue
-            metadata, reason = _proposal_validity(
-                proposal, parent, target, contaminant, generated, cfg)
-            if reason is not None:
-                failures[f"{source}:{reason}"] += 1
-                continue
+            if ranked is not None:
+                proposal, metadata = ranked[attempt]
+            else:
+                proposal = _proposal_for_source(
+                    source, parent_sequence, rng, mass_gap_index, cfg)
+                if proposal is None:
+                    failures[f"{source}:no_proposal"] += 1
+                    continue
+                metadata, reason = _proposal_validity(
+                    proposal, parent, target, contaminant, generated, cfg)
+                if reason is not None:
+                    failures[f"{source}:{reason}"] += 1
+                    continue
             assert metadata is not None
 
             query_id = _stable_id(
@@ -652,7 +757,7 @@ def _generate_for_parent(
                 "precursor_mz": float(parent._precursor_mz),
                 "parent_sequence": parent_sequence,
                 "local_proposal_schema": (
-                    LOCAL_PROPOSAL_SCHEMA
+                    (LOCAL_RANKED_SCHEMA if ranked is not None else LOCAL_PROPOSAL_SCHEMA)
                     if source == SOURCE_LOCAL_MASS_GAP else None),
                 "local_uses_observed_fragment_anchors": False,
                 "local_start": proposal.local_start,
@@ -853,6 +958,8 @@ def build_counterfactual_negatives(
         "schema": BUILD_SCHEMA,
         "dataset_split": cfg.dataset_split,
         "labeling": canonical_labeling_name(cfg.labeling),
+        "local_strategy": cfg.local_strategy,
+        "local_candidate_pool_size": cfg.local_candidate_pool_size,
         "scope": {
             "candidate_deduplication": "parent_observation_li_sequence_v1",
             "modified_peptides": "excluded",
@@ -870,6 +977,10 @@ def build_counterfactual_negatives(
             "hardness": (
                 "not assigned at generation; extract real light/heavy "
                 "features before mining"),
+            "local_selection": (
+                "bounded unique proposal pool; preserve K/R counts; rank by minimum light/heavy theoretical overlap"
+                if cfg.local_strategy == 'label_preserving_overlap' else
+                "first valid random mass-gap proposals"),
         },
         "counts": {
             "input_parents": len(parents),
@@ -987,6 +1098,8 @@ def load_job(path: str) -> CounterfactualJob:
             "local_max_segment_length", fallback=4),
         local_min_shared_fragment_fraction=section.getfloat(
             "local_min_shared_fragment_fraction", fallback=0.5),
+        local_strategy=section.get('local_strategy', 'random_mass_gap').strip(),
+        local_candidate_pool_size=section.getint('local_candidate_pool_size', fallback=32),
         require_positive_label=section.getboolean(
             "require_positive_label", fallback=True),
         require_tryptic_c_terminus=section.getboolean(

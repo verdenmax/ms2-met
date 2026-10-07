@@ -308,12 +308,15 @@ def test_evaluate_cross_test(tmp_path):
     assert np.allclose(ens, np.mean(per, axis=0))
     assert (len(per_fold) == 5 and "roc_auc" in per_fold[0]
             and "error_pr_auc" in per_fold[0]
-            and "oracle_test_fnr_at_fpr5" in per_fold[0])
+            and "retrospective_test_working_points" in per_fold[0])
     assert {"member_model_roc_auc_mean", "member_model_roc_auc_std",
             "member_model_error_pr_auc_mean",
-            "member_model_error_pr_auc_std",
-            "member_model_oracle_fnr_at_fpr5_mean",
-            "member_model_oracle_fnr_at_fpr5_std"} <= set(agg)
+            "member_model_error_pr_auc_std"} <= set(agg)
+    oracle = agg["retrospective_test_working_points"]
+    assert {"member_model_oracle_fnr_at_fpr5_mean",
+            "member_model_oracle_fnr_at_fpr5_std"} <= set(oracle)
+    assert oracle["oracle"] is True and oracle["deployable"] is False
+    assert not any("oracle" in key for key in agg)
     assert "fpr_10" in agg["locked_operating_points"]
     locked = agg["locked_operating_points"]["fpr_10"]
     assert locked["method"] == "fold_calibrated_majority_vote"
@@ -323,7 +326,8 @@ def test_evaluate_cross_test(tmp_path):
     from sklearn.metrics import roc_auc_score as _auc
     assert np.isclose(per_fold[0]["roc_auc"], _auc(yb, per[0]))
     assert np.isclose(
-        per_fold[0]["oracle_test_fnr_at_fpr5"], _fnr(yb, per[0]))
+        per_fold[0]["retrospective_test_working_points"]["fnr_at_fpr5"],
+        _fnr(yb, per[0]))
     assert np.isclose(agg["member_model_roc_auc_mean"],
                       np.mean([m["roc_auc"] for m in per_fold]))
     # single-class external y -> per-fold + agg NaN, but ensemble still scores
@@ -358,7 +362,19 @@ def test_main_cross_test_mode(tmp_path):
                              "--logpath", str(tmp_path / "log.txt")])
     res = json.loads((tmp_path / "r.cv.json").read_text())
     assert res["mode"] == "cross_test"
-    assert len(res["member_model_retrospective_metrics"]) == 5
+    oracle = res["retrospective_test_working_points"]
+    assert len(oracle["member_model_retrospective_metrics"]) == 5
+    assert oracle["oracle"] is True and oracle["deployable"] is False
+    assert "member_model_retrospective_metrics" not in res
+    assert "retrospective_test_metrics_by_source" not in res
+    assert not any("oracle" in key for key in res)
+    assert "member_model_oracle_fnr_at_fpr5_mean" in oracle
+    for member in oracle["member_model_retrospective_metrics"]:
+        point = member["retrospective_test_working_points"]
+        assert point["oracle"] is True and point["deployable"] is False
+    for source in oracle["retrospective_test_metrics_by_source"].values():
+        assert source["oracle"] is True and source["deployable"] is False
+        assert source["threshold_source"] == "external_test_labels"
     assert "member_model_roc_auc_mean" in res and "train_oof_roc_auc" in res
     assert "fnr_at_fpr5" not in res
     assert res["retrospective_test_working_points"][

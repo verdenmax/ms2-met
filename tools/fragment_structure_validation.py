@@ -27,6 +27,7 @@ from tools.counterfactual_effectiveness import (
     verify_effectiveness_bundle,
 )
 from tools.spec_trainer.src.cohort import apply_training_cohort
+from tools.extraction_integrity import reject_partial_extraction
 from tools.spec_trainer.src.cv_train import (
     _configured_predefined_protocol, _predefined_cv_splits,
     _predefined_inner_split, _validate_frame,
@@ -56,8 +57,10 @@ STATUS_COLUMNS = ['fragment_structure_valid', 'fragment_structure_version',
                   'fragment_structure_status']
 CODE_FILES = [
     'tools/fragment_structure_validation.py',
+    'tools/extraction_integrity.py',
     'tools/counterfactual_effectiveness.py',
     'tools/spec_trainer/src/cv_train.py', 'tools/spec_trainer/src/cv_core.py',
+    'tools/spec_trainer/src/fit_policy.py', 'tools/spec_trainer/src/member_augmentation.py',
     'tools/spec_trainer/src/feature_groups.py',
     'tools/spec_trainer/src/feature_cols.py',
     'tools/spec_trainer/src/sample_groups.py', 'tools/spec_trainer/src/cohort.py',
@@ -212,6 +215,8 @@ def _validate_inner(train, cfg):
 
 
 def build_bundle(features, source_features, manifest, config, output_root):
+    reject_partial_extraction(features)
+    reject_partial_extraction(source_features)
     root = Path(output_root).resolve()
     if root.exists():
         raise FileExistsError(f'refusing to overwrite validation bundle: {root}')
@@ -299,6 +304,14 @@ def verify_bundle(root):
 
 def _validate_completed_job(root, job):
     path = root/job['result_dir']
+    result = json.loads((path/'training.cv.json').read_text())
+    hashes = result.get('artifact_sha256', {})
+    required = {str(Path(p).resolve()) for p in result['model_paths']}
+    required.update(str((path/f'training.cv.{suffix}').resolve())
+                    for suffix in ('oof.csv', 'test_scores.csv', 'suspects.csv'))
+    if set(hashes) != required or any(not Path(p).is_file() or _sha256(Path(p)) != sha
+                                      for p, sha in hashes.items()):
+        raise ValueError('completed training artifacts changed or missing checksums')
     scores = pd.read_csv(path/'training.cv.test_scores.csv', float_precision='round_trip')
     _validate_training_result(root, job['fold'], job['arm'], scores)
     cols = [SAMPLE, GROUP, OUTER, 'label']
@@ -306,7 +319,6 @@ def _validate_completed_job(root, job):
     if scores[SAMPLE].duplicated().any() or not expected[cols].sort_values(SAMPLE).reset_index(drop=True).equals(
             scores[cols].sort_values(SAMPLE).reset_index(drop=True)):
         raise ValueError('completed training predictions do not match frozen test membership')
-    result = json.loads((path/'training.cv.json').read_text())
     if result['experiment']['feature_cols'] != json.loads((root/'protocol.json').read_text())['feature_columns'][job['arm']]:
         raise ValueError('completed model used different feature columns')
     if len(result['model_paths']) != 5 or len(result['train_fold_metrics']) != 5:
@@ -342,25 +354,20 @@ def _validate_completed_job(root, job):
         votes = ((1-member_scores) >= thresholds[:, None]).mean(axis=0)
         if not np.allclose(votes, scores[f'{key}_error_vote_fraction'], rtol=0, atol=1e-12):
             raise ValueError('saved votes disagree with individual member thresholds')
-    for model in result['model_paths']:
-        if not Path(model).is_file():
-            raise FileNotFoundError(f'completed job model missing: {model}')
 
 
 def train_bundle(root, *, verifier=None, job_validator=None):
     root = Path(root).resolve()
     _, protocol = (verifier or verify_bundle)(root)
     validate_job = job_validator or _validate_completed_job
-    # One experiment writer at a time; interrupted partial jobs are retried in
-    # place, while verified completed jobs are never retrained or overwritten.
-    lock = root/'.train.lock'
-    try:
-        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError as exc:
-        raise RuntimeError(f'training lock exists: {lock}; inspect its PID before removing a stale lock') from exc
-    os.close(descriptor)
-    lock.write_text(str(os.getpid())+'\n')
-    try:
+    # Keep the inode stable: unlinking a flock file permits two different locks
+    # at the same path. Children retain it if this coordinator is killed.
+    import fcntl
+    with (root/'.training.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        legacy = root/'.train.lock'
+        if legacy.exists():
+            raise RuntimeError(f'legacy training lock exists: {legacy}; inspect its PID before removing a stale lock')
         for job in protocol['jobs']:
             directory = root/job['result_dir']
             if (directory/'training.cv.json').exists():
@@ -374,11 +381,9 @@ def train_bundle(root, *, verifier=None, job_validator=None):
                 '--config', str(root/job['config']),
                 '--name', f'structure_fold_{job["fold"]}_{job["arm"]}',
                 '--logpath', str(directory/'train.log'), '--overwrite',
-            ], cwd=PROJECT, check=True)
+            ], cwd=PROJECT, check=True, pass_fds=(lock.fileno(),))
             validate_job(root, job)
         _atomic_json(root/'bundle_status.json', {**SEMANTICS, 'schema': protocol['schema'], 'status': 'trained'})
-    finally:
-        lock.unlink()
 
 
 def _transitions(pooled):

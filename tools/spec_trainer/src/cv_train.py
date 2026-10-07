@@ -22,6 +22,8 @@ import pandas as pd
 import yaml
 
 if __package__:
+    from .fit_policy import fit_weights
+    from .member_augmentation import validate_member_augmentation
     from .cv_core import (
         METRIC_SEMANTICS_VERSION, average_proba, audit_labels,
         evaluate_at_threshold, evaluate_oof, make_cv_splits, threshold_at_fpr,
@@ -31,9 +33,11 @@ if __package__:
         resolve_configured_feature_cols, validate_synthetic_features,
     )
     from .sample_groups import (
-        RELATIONSHIP_COLUMNS, prepare_cv_groups, validate_cv_groups,
+        RELATIONSHIP_COLUMNS, prepare_cv_groups, synthetic_rows, validate_cv_groups,
     )
 else:  # Direct script entry: src/ is placed on sys.path.
+    from fit_policy import fit_weights
+    from member_augmentation import validate_member_augmentation
     from cv_core import (
         METRIC_SEMANTICS_VERSION, average_proba, audit_labels,
         evaluate_at_threshold, evaluate_oof, make_cv_splits, threshold_at_fpr,
@@ -43,12 +47,21 @@ else:  # Direct script entry: src/ is placed on sys.path.
         resolve_configured_feature_cols, validate_synthetic_features,
     )
     from sample_groups import (
-        RELATIONSHIP_COLUMNS, prepare_cv_groups, validate_cv_groups,
+        RELATIONSHIP_COLUMNS, prepare_cv_groups, synthetic_rows, validate_cv_groups,
     )
 
 
 _SOURCE_FILE = "__source_file"
 _SOURCE_ROW = "__source_row"
+_RETROSPECTIVE_TEST_METADATA = {
+    "metric_semantics": METRIC_SEMANTICS_VERSION,
+    "positive_class": "incorrect_identification",
+    "threshold_source": "external_test_labels",
+    "oracle": True,
+    "deployable": False,
+    "interpretation": (
+        "oracle discrimination analysis; not deployable locked threshold performance"),
+}
 
 
 def read_dataframe(train_files):
@@ -161,7 +174,7 @@ def _validate_frame(df, feature_cols, target_col, group_col=None):
         raise ValueError(f"feature schema is missing columns: {missing}")
     non_numeric = [
         column for column in feature_cols
-        if not pd.api.types.is_numeric_dtype(df[column])]
+        if not df.empty and not pd.api.types.is_numeric_dtype(df[column])]
     if non_numeric:
         raise ValueError(f"model features must be numeric: {non_numeric}")
     infinite = [
@@ -532,20 +545,47 @@ def _configured_predefined_protocol(frame, data_cfg, n_folds):
     }
 
 
+def _validate_real_external_split(train, external, feature_cols, extra=None):
+    """Protect the full real holdout, including parents never selected for mining.
+
+    Training and extra neg20 may share frozen groups. Neither may share sample
+    identities, groups, or visible sequence/family relationships with the test.
+    """
+    if external.empty:
+        raise ValueError('augmentation requires a nonempty real external test')
+    group, identity = "leakage_group_id", "experiment_sample_id"
+    frames = [("train", train), ("test", external)]
+    if extra is not None:
+        frames.append(("augmentation", extra))
+    for name, frame in frames:
+        _validate_frame(frame, feature_cols, "label", group)
+        for column in (group, identity, "sequence"):
+            if column not in frame or frame[column].astype("string").str.strip().fillna("").eq("").any():
+                raise ValueError(f"real {name} requires nonempty {column}")
+        if frame[identity].duplicated().any():
+            raise ValueError(f"real {name} has duplicate sample IDs")
+        if synthetic_rows(frame).any():
+            raise ValueError(f"real {name} must not contain synthetic rows")
+    combined = pd.concat([frame for _, frame in frames], ignore_index=True, sort=False)
+    if combined[identity].duplicated().any():
+        raise ValueError("fit augmentation/train/test overlaps frozen sample IDs")
+    prepare_cv_groups(combined, group, frozen_group_graph=True)
+    # Use the same token normalization as the frozen relationship validator.
+    fitting_groups = set(train[group].astype('string').str.strip())
+    if extra is not None:
+        fitting_groups.update(extra[group].astype('string').str.strip())
+    if set(external[group].astype('string').str.strip()) & fitting_groups:
+        raise ValueError("fit augmentation/train overlaps external test groups")
+
+
 def validate_fit_augmentation(train, extra, external, feature_cols):
     """Validate real neg20 rows used only for fitting, before any model fits.
 
     The experiment builder supplies the complete frozen relationship graph.
     Here we additionally reject broken relationships visible in these inputs.
     """
-    group, identity = "leakage_group_id", "experiment_sample_id"
-    for name, frame in (("train", train), ("augmentation", extra), ("test", external)):
-        _validate_frame(frame, feature_cols, "label", group)
-        for column in (group, identity, "sequence"):
-            if column not in frame or frame[column].astype("string").str.strip().fillna("").eq("").any():
-                raise ValueError(f"fit augmentation {name} requires nonempty {column}")
-        if frame[identity].duplicated().any():
-            raise ValueError(f"fit augmentation {name} has duplicate sample IDs")
+    _validate_real_external_split(train, external, feature_cols, extra=extra)
+    group = "leakage_group_id"
     if extra.empty or not extra.label.eq(0).all():
         raise ValueError("fit augmentation requires nonempty real incorrect IDs only")
     if "negative_source" not in extra or not extra.negative_source.eq("real_entrapment_neg20").all():
@@ -561,12 +601,6 @@ def validate_fit_augmentation(train, extra, external, feature_cols):
         q01 = pd.to_numeric(frame.q_value, errors="coerce")
         if not (q01.ge(0) & q01.le(.01)).all():
             raise ValueError("fit augmentation must preserve real q<=0.01 calibration/test rows")
-    combined = pd.concat([train, extra, external], ignore_index=True, sort=False)
-    if combined[identity].duplicated().any():
-        raise ValueError("fit augmentation overlaps frozen sample IDs")
-    prepare_cv_groups(combined, group, frozen_group_graph=True)
-    if set(external[group]) & set(pd.concat([train[group], extra[group]])):
-        raise ValueError("fit augmentation/train overlaps external test groups")
     return {
         "mode": "real_neg20_fitting_only_v1", "n_actual_error": len(extra),
         "n_groups": int(extra[group].nunique()),
@@ -589,7 +623,8 @@ def select_fit_augmentation(extra, blocked_groups):
 
 def assemble_oof(df, X, y, groups, cfg, feature_cols, model_prefix,
                  return_fold_ids=False, predefined_fold_ids=None,
-                 predefined_inner_valid=None, fit_augmentation=None):
+                 predefined_inner_valid=None, fit_augmentation=None,
+                 member_fit_augmentation=None, external_test=None):
     """Train one model per fold, collect leak-free OOF preds, save fold models.
 
     Returns (oof_proba, fold_metrics, model_paths), plus fold IDs when
@@ -607,18 +642,37 @@ def assemble_oof(df, X, y, groups, cfg, feature_cols, model_prefix,
     valid_size = float(cfg["training"].get("valid_size", 0.15))
     min_class_groups = int(
         cfg["training"].get("min_class_groups_per_split", 1))
+    stopping_metric = cfg['training'].get('early_stopping_metric', 'configured')
+    if stopping_metric not in ('configured', 'auc', 'fnr_at_fpr5'):
+        raise ValueError(f'unknown early_stopping_metric: {stopping_metric}')
+    if stopping_metric != 'configured' and cfg['model']['type'] != 'lightgbm':
+        raise ValueError('explicit early_stopping_metric requires LightGBM')
     target_fprs, _ = _operating_targets(cfg)
     if min_class_groups < 1:
         raise ValueError("training.min_class_groups_per_split must be >= 1")
     grp_vals = None if groups is None else groups.values
+    if member_fit_augmentation is not None:
+        if external_test is None:
+            raise ValueError('member augmentation requires the real external test for group checks')
+        _validate_real_external_split(df, external_test, feature_cols)
+        if (set(member_fit_augmentation) != set(range(n_folds)) or groups is None
+                or cfg['data'].get('group_col') != 'leakage_group_id'
+                or not cfg['data'].get('frozen_group_graph')
+                or predefined_fold_ids is None or predefined_inner_valid is None
+                or not np.array_equal(np.asarray(groups), df.leakage_group_id.to_numpy())):
+            raise ValueError('member augmentation requires every member and frozen group/split assignments')
+        for selected in member_fit_augmentation.values():
+            _validate_frame(selected, feature_cols, 'label', 'leakage_group_id')
     if fit_augmentation is not None:
+        if external_test is None:
+            raise ValueError('fit augmentation requires the real external test for group checks')
         if groups is None or cfg["data"].get("group_col") != "leakage_group_id":
             raise ValueError("fit augmentation requires frozen leakage_group_id groups")
         if not np.array_equal(np.asarray(groups), df.leakage_group_id.to_numpy()):
             raise ValueError("fit augmentation groups must equal the frozen dataframe groups")
-        # API callers get the same validation as the CLI (the CLI also checks
-        # the external test). No derived rows are ever appended to the OOF df.
-        validate_fit_augmentation(df, fit_augmentation, df.iloc[:0], feature_cols)
+        # API callers get the same full holdout validation as the CLI.
+        # No derived rows are ever appended to the OOF dataframe.
+        validate_fit_augmentation(df, fit_augmentation, external_test, feature_cols)
 
     if predefined_fold_ids is None:
         splits = make_cv_splits(
@@ -657,19 +711,42 @@ def assemble_oof(df, X, y, groups, cfg, feature_cols, model_prefix,
             k, counts["train"], counts["valid"], counts["oof_test"])
 
         fit_x, fit_y = X.iloc[tr2], y.iloc[tr2]
+        fit_synthetic = synthetic_rows(df.iloc[tr2]).to_numpy(dtype=bool)
         augmentation_audit = None
         if fit_augmentation is not None:
             selected, augmentation_audit = select_fit_augmentation(
                 fit_augmentation, set(groups.iloc[np.r_[val, te_idx]]))
             fit_x = pd.concat([fit_x, selected[feature_cols]], ignore_index=True)
             fit_y = pd.concat([fit_y, selected.label], ignore_index=True)
+            fit_synthetic = np.r_[fit_synthetic, np.zeros(len(selected), dtype=bool)]
             augmentation_audit.update(
                 n_total_fit_correct=int(fit_y.eq(1).sum()),
                 n_total_fit_error=int(fit_y.eq(0).sum()),
                 error_fraction=float(fit_y.eq(0).mean()))
             logging.info("fold %d fitting-only augmentation: %s", k, augmentation_audit)
+        synthetic_audit = None
+        if member_fit_augmentation is not None:
+            selected = member_fit_augmentation[k]
+            blocked = df.iloc[np.r_[val, te_idx]]
+            if external_test is not None:
+                blocked = pd.concat([blocked, external_test], ignore_index=True)
+            synthetic_audit = validate_member_augmentation(
+                selected, df.iloc[tr2], blocked, feature_cols)
+            # Also check bridges involving the eligible real neg20 fitting pool.
+            if fit_augmentation is not None and len(selected):
+                legal_extra, _ = select_fit_augmentation(
+                    fit_augmentation, set(blocked.leakage_group_id))
+                prepare_cv_groups(pd.concat([df, legal_extra, selected], ignore_index=True),
+                                  'leakage_group_id', frozen_group_graph=True)
+            if not selected.empty:
+                fit_x = pd.concat([fit_x, selected[feature_cols]], ignore_index=True)
+                fit_y = pd.concat([fit_y, selected.label], ignore_index=True)
+                fit_synthetic = np.r_[fit_synthetic, np.ones(len(selected), dtype=bool)]
+        weights, weight_audit = fit_weights(
+            fit_y, fit_synthetic, cfg['training'], cfg['model'])
         model = ModelManager.create(cfg, feature_names=feature_cols)
-        model.fit(fit_x, fit_y, X.iloc[val], y.iloc[val])
+        fit_kwargs = {} if weights is None else {'sample_weight': weights}
+        model.fit(fit_x, fit_y, X.iloc[val], y.iloc[val], **fit_kwargs)
         oof[te_idx] = model.predict_proba(X.iloc[te_idx])
         oof_folds[te_idx] = k
 
@@ -717,6 +794,10 @@ def assemble_oof(df, X, y, groups, cfg, feature_cols, model_prefix,
             })
         if augmentation_audit is not None:
             fold_metrics[-1]["fit_augmentation"] = augmentation_audit
+        if synthetic_audit is not None:
+            fold_metrics[-1]['member_fit_augmentation'] = synthetic_audit
+        fold_metrics[-1]['fit_policy'] = weight_audit
+        fold_metrics[-1]['early_stopping_metric'] = cfg['training'].get('early_stopping_metric', 'configured')
 
     assert not np.isnan(oof).any(), "OOF has NaN — some sample never predicted"
     assert (oof_folds >= 0).all(), "some sample has no OOF fold assignment"
@@ -768,6 +849,7 @@ def main(argv=None):
 
     augmentation_files = cfg["data"].get("fit_augmentation_files") or []
     augmentation, augmentation_audit = None, None
+    augmentation_external = None
     if augmentation_files:
         if (not isinstance(augmentation_files, list) or not frozen_group_graph
                 or group_col != "leakage_group_id" or target_col != "label"
@@ -781,13 +863,40 @@ def main(argv=None):
             cfg["data"].get("cohort"), target_col=target_col)
         if len(eligible) != len(df)+len(augmentation):
             raise ValueError("fit augmentation must already satisfy the frozen cohort")
-        external = read_dataframe(cfg["data"]["test_files"])
-        augmentation_audit = validate_fit_augmentation(df, augmentation, external, feature_cols)
+        augmentation_external = read_dataframe(cfg["data"]["test_files"])
+        augmentation_audit = validate_fit_augmentation(
+            df, augmentation, augmentation_external, feature_cols)
+
+    member_files = cfg['data'].get('member_fit_augmentation_files')
+    member_augmentation, member_input_files = None, []
+    if member_files is not None:
+        if (not isinstance(member_files, dict) or not frozen_group_graph
+                or group_col != 'leakage_group_id' or target_col != 'label'
+                or not cfg['data'].get('test_files')
+                or set(cfg['data']['test_files']) == set(train_files)):
+            raise ValueError('member_fit_augmentation_files requires frozen real external testing')
+        n_members = int(cfg['training'].get('cv_folds', 5))
+        if set(map(str, member_files)) != set(map(str, range(n_members))) or len(member_files) != n_members:
+            raise ValueError('member augmentation files must cover exactly all members')
+        member_augmentation = {}
+        for key, files in member_files.items():
+            if not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files):
+                raise ValueError('each member requires a list of CSV paths (empty pools use header-only CSVs)')
+            selected = read_dataframe(files)
+            eligible, _ = apply_training_cohort(pd.concat([df, selected], ignore_index=True),
+                                                cfg['data'].get('cohort'), target_col=target_col)
+            if len(eligible) != len(df) + len(selected):
+                raise ValueError('member augmentation must satisfy the frozen cohort')
+            member_augmentation[int(key)] = selected
+            member_input_files.extend(files)
+        if augmentation_external is None:
+            augmentation_external = read_dataframe(cfg['data']['test_files'])
 
     oof, fold_metrics, model_paths, oof_folds = assemble_oof(
         df, X, y, groups, cfg, feature_cols, model_prefix,
         return_fold_ids=True, predefined_fold_ids=predefined_fold_ids,
-        predefined_inner_valid=predefined_inner_valid, fit_augmentation=augmentation)
+        predefined_inner_valid=predefined_inner_valid, fit_augmentation=augmentation,
+        member_fit_augmentation=member_augmentation, external_test=augmentation_external)
 
     target_fprs, primary_target_fpr = _operating_targets(cfg)
     operating_points = {}
@@ -834,25 +943,26 @@ def main(argv=None):
             "roc_auc": retrospective["roc_auc"],
             "error_pr_auc": retrospective["error_pr_auc"],
             "retrospective_test_working_points": {
-                "threshold_source": "external_test_labels",
-                "interpretation": (
-                    "oracle discrimination analysis; not deployable locked "
-                    "threshold performance"),
+                **test_agg["retrospective_test_working_points"],
                 "fnr_at_fpr5": retrospective["fnr_at_fpr5"],
                 "error_recall_at_fpr10": retrospective[
                     "error_recall_at_fpr10"],
                 "working_points": retrospective["working_points"],
+                "member_model_retrospective_metrics": member_retrospective,
+                "retrospective_test_metrics_by_source": {
+                    source: {**_RETROSPECTIVE_TEST_METADATA, **metrics}
+                    for source, metrics in _metrics_by_source(
+                        test_df, eval_y, eval_proba).items()
+                },
             },
-            "member_model_retrospective_metrics": member_retrospective,
             "train_oof_roc_auc": train_oof["roc_auc"],
             "train_oof_error_pr_auc": train_oof["error_pr_auc"],
             "train_oof_fnr_at_fpr5": train_oof["fnr_at_fpr5"],
             "train_fold_metrics": fold_metrics,
             "train_oof_metrics_by_source": _metrics_by_source(df, y, oof),
-            "retrospective_test_metrics_by_source": _metrics_by_source(
-                test_df, eval_y, eval_proba),
         }
-        summary.update(test_agg)
+        summary.update({key: value for key, value in test_agg.items()
+                        if key != "retrospective_test_working_points"})
         for key, locked in test_agg["locked_operating_points"].items():
             operating_points[key]["external_ensemble"] = locked
         test_missingness = _missingness_audit(
@@ -943,7 +1053,18 @@ def main(argv=None):
     if augmentation_audit is not None:
         summary["experiment"]["fit_augmentation"] = augmentation_audit
         summary["experiment"]["augmented_train_test_sequence_overlap"] = _sequence_overlap(
-            pd.concat([df, augmentation], ignore_index=True), external, "sequence")
+            pd.concat([df, augmentation], ignore_index=True), augmentation_external, "sequence")
+    if member_augmentation is not None:
+        summary['experiment']['member_fit_augmentation'] = {
+            'mode': 'silver_synthetic_member_fitting_only_v1',
+            'early_stopping_augmented': False, 'oof_calibration_augmented': False,
+            'external_test_augmented': False,
+            'label_confidence': 'silver_generated_not_independent_truth',
+            'members': {str(m['fold']): m['member_fit_augmentation'] for m in fold_metrics},
+        }
+        summary['experiment']['augmented_train_test_sequence_overlap'] = _sequence_overlap(
+            pd.concat([df, *([augmentation] if augmentation is not None else []),
+                       *member_augmentation.values()], ignore_index=True), augmentation_external, 'sequence')
 
     audit_cfg = cfg.get("audit", {})
     susp, suspect_total = audit_labels(
@@ -975,13 +1096,18 @@ def main(argv=None):
             if test_prediction_frame is not None else None),
     }
     summary["provenance"] = _provenance(
-        args, cfg, list(train_files)+augmentation_files, test_files or [])
+        args, cfg, list(train_files)+augmentation_files+member_input_files, test_files or [])
 
     # Write the JSON last: its presence is the completion marker for the bundle.
     _atomic_csv(artifact_paths["suspects"], susp)
     _atomic_csv(artifact_paths["oof_predictions"], oof_frame)
     if test_prediction_frame is not None:
         _atomic_csv(artifact_paths["test_predictions"], test_prediction_frame)
+    completed_files = [*model_paths, artifact_paths['suspects'], artifact_paths['oof_predictions']]
+    if test_prediction_frame is not None:
+        completed_files.append(artifact_paths['test_predictions'])
+    summary['artifact_sha256'] = {
+        os.path.abspath(path): _file_fingerprint(path)['sha256'] for path in completed_files}
     _atomic_json(artifact_paths["result"], summary)
 
     primary = operating_points[primary_key]
@@ -1037,9 +1163,11 @@ def evaluate_cross_test(model_paths, X, y, fold_metrics=None,
 
     Returns (ens_proba, per_fold, agg), plus member scores/votes when requested:
     - ens_proba: mean of the K fold models' predictions on X (cross_test score).
-    - per_fold: error-positive metrics for each fold model on the
-      external test (NaN when y is single-class).
-    - agg: fold means/std under the same metric convention.
+    - per_fold: error-positive ranking metrics for each fold model on the
+      external test (NaN when y is single-class); external-label working
+      points live only under retrospective_test_working_points.
+    - agg: member means/std, a separate retrospective_test_working_points
+      subtree for oracle summaries, and locked calibration decisions.
     lightgbm imported lazily.
     """
     y = np.asarray(y)
@@ -1049,45 +1177,58 @@ def evaluate_cross_test(model_paths, X, y, fold_metrics=None,
     per_fold = []
     for k, p in enumerate(probas):
         if one_class:
-            per_fold.append({
-                "fold": k, "roc_auc": float("nan"),
+            metrics = {
+                "roc_auc": float("nan"),
                 "error_pr_auc": float("nan"),
-                "oracle_test_fnr_at_fpr5": float("nan"),
-                "oracle_test_error_recall_at_fpr10": float("nan")})
+                "fnr_at_fpr5": float("nan"),
+                "error_recall_at_fpr10": float("nan"),
+                "working_points": {},
+            }
         else:
             metrics = evaluate_oof(y, p)
-            per_fold.append({
-                "fold": k,
-                "roc_auc": metrics["roc_auc"],
-                "error_pr_auc": metrics["error_pr_auc"],
-                "oracle_test_fnr_at_fpr5": metrics["fnr_at_fpr5"],
-                "oracle_test_error_recall_at_fpr10": metrics[
+        per_fold.append({
+            "metric_semantics": METRIC_SEMANTICS_VERSION,
+            "positive_class": "incorrect_identification",
+            "fold": k,
+            "roc_auc": metrics["roc_auc"],
+            "error_pr_auc": metrics["error_pr_auc"],
+            "retrospective_test_working_points": {
+                **_RETROSPECTIVE_TEST_METADATA,
+                "fnr_at_fpr5": metrics["fnr_at_fpr5"],
+                "error_recall_at_fpr10": metrics[
                     "error_recall_at_fpr10"],
-                "working_point_source": "external_test_labels",
-            })
+                "working_points": metrics["working_points"],
+            },
+        })
     aucs = [m["roc_auc"] for m in per_fold
             if not np.isnan(m["roc_auc"])]
     error_pr_aucs = [m["error_pr_auc"] for m in per_fold
                      if not np.isnan(m["error_pr_auc"])]
-    fnrs = [m["oracle_test_fnr_at_fpr5"] for m in per_fold
-            if not np.isnan(m["oracle_test_fnr_at_fpr5"])]
-    recalls = [m["oracle_test_error_recall_at_fpr10"] for m in per_fold
-               if not np.isnan(m["oracle_test_error_recall_at_fpr10"])]
+    oracle_members = [m["retrospective_test_working_points"] for m in per_fold]
+    fnrs = [m["fnr_at_fpr5"] for m in oracle_members
+            if not np.isnan(m["fnr_at_fpr5"])]
+    recalls = [m["error_recall_at_fpr10"] for m in oracle_members
+               if not np.isnan(m["error_recall_at_fpr10"])]
     agg = {
+        "metric_semantics": METRIC_SEMANTICS_VERSION,
+        "positive_class": "incorrect_identification",
         "member_model_roc_auc_mean": float(np.mean(aucs)) if aucs else float("nan"),
         "member_model_roc_auc_std": float(np.std(aucs)) if aucs else float("nan"),
         "member_model_error_pr_auc_mean": float(np.mean(error_pr_aucs))
         if error_pr_aucs else float("nan"),
         "member_model_error_pr_auc_std": float(np.std(error_pr_aucs))
         if error_pr_aucs else float("nan"),
-        "member_model_oracle_fnr_at_fpr5_mean": (
-            float(np.mean(fnrs)) if fnrs else float("nan")),
-        "member_model_oracle_fnr_at_fpr5_std": (
-            float(np.std(fnrs)) if fnrs else float("nan")),
-        "member_model_oracle_error_recall_at_fpr10_mean": float(np.mean(recalls))
-        if recalls else float("nan"),
-        "member_model_oracle_error_recall_at_fpr10_std": float(np.std(recalls))
-        if recalls else float("nan"),
+        "retrospective_test_working_points": {
+            **_RETROSPECTIVE_TEST_METADATA,
+            "member_model_oracle_fnr_at_fpr5_mean": (
+                float(np.mean(fnrs)) if fnrs else float("nan")),
+            "member_model_oracle_fnr_at_fpr5_std": (
+                float(np.std(fnrs)) if fnrs else float("nan")),
+            "member_model_oracle_error_recall_at_fpr10_mean": (
+                float(np.mean(recalls)) if recalls else float("nan")),
+            "member_model_oracle_error_recall_at_fpr10_std": (
+                float(np.std(recalls)) if recalls else float("nan")),
+        },
         "member_model_dispersion_note": (
             "same external test set scored by overlapping training models; "
             "std is not an independent-test confidence interval"),
