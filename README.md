@@ -62,6 +62,10 @@ mzML (DIA raw) + 搜索结果(DIA-NN/AlphaDIA/pFind/JSON)
 
 ## 快速上手 / Quickstart
 
+[示例配置](config.ini) 使用 AlphaPeptDeep 预测谱图，默认在预测特征中去掉 y1。
+先按[安装与配置说明](docs/alphapeptdeep.md)准备模型，核对仪器、NCE 和输入文件。
+也可以设置 `[speclib] source = ppred` 使用原谱库，或改为 `none` 关闭预测。
+
 ```bash
 # 1 · 主流程特征提取 / run feature extraction → result.csv
 python main.py --configpath config.ini --logpath ms2.log

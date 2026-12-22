@@ -28,6 +28,39 @@ I1_KEYS = (
 )
 
 
+def predicted_with_y1_policy(pred_frags, seq_len, policy):
+    """Filter every charge of y1 without altering the shared raw predictions."""
+    if policy == "keep" or not pred_frags:
+        return pred_frags
+    if policy not in ("drop", "half"):
+        raise ValueError(f"Unknown y1_policy: {policy}")
+    cut = frag_pos_for_ion("y", 1, seq_len)
+    predicted = {}
+    for key, value in pred_frags.items():
+        if key[:2] != ("y", cut):
+            predicted[key] = value
+        elif policy == "half":
+            predicted[key] = value * .5
+    return predicted
+
+
+def apply_y1_policy(records, pred_frags, seq_len, policy):
+    """Apply to the predicted-evidence branch only, before ranking or finding W."""
+    predicted = predicted_with_y1_policy(pred_frags, seq_len, policy)
+    if policy == "keep" or not pred_frags:
+        return records, predicted
+    observed = []
+    for record in records:
+        if record["ion_type"] != "y" or record["ion_num"] != 1:
+            observed.append(record)
+        elif policy == "half":
+            scaled = record.copy()
+            for col in ("light_apex", "heavy_apex", "heavy_coelut"):
+                scaled[col] *= .5
+            observed.append(scaled)
+    return observed, predicted
+
+
 def _nan_i1() -> dict:
     d = {k: float("nan") for k in I1_KEYS}
     d["n_fragments_in_F"] = 0

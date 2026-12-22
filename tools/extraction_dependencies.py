@@ -7,6 +7,7 @@ from pathlib import Path
 
 from spectrum.labeling import HeavyType, parse_heavy_type
 from spectrum.psm_dataset_manifest import manifest_path
+from workflows.prediction_config import PeptDeepSettings, WORKER, prediction_contract
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -55,8 +56,13 @@ def extraction_dependencies(config_path, *, include_search_results=True):
         paths.update(psm_manifest_dependencies(
             config['input']['light_result_file'].strip(),
             required=labeling in (HeavyType.C13, HeavyType.N15)))
-    library = config.get('speclib', 'speclib_dir', fallback='').strip()
-    if library:
+    source = prediction_contract(config)['source']
+    if source == 'alphapeptdeep':
+        settings = PeptDeepSettings.from_config(config)
+        paths[resolve_path(settings.model_zip)] = 'file'
+        paths[WORKER.resolve()] = 'file'
+    elif source == 'ppred':
+        library = config.get('speclib', 'speclib_dir').strip()
         paths[resolve_path(library)] = 'speclib_directory'
         for key in ('speclib_fasta', 'speclib_mod'):
             value = config.get('speclib', key, fallback='').strip()

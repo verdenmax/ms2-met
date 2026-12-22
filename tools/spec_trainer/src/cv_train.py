@@ -22,6 +22,7 @@ import pandas as pd
 import yaml
 
 if __package__:
+    from .prediction_protocol import training_prediction
     from .fit_policy import fit_weights
     from .member_augmentation import validate_member_augmentation
     from .cv_core import (
@@ -36,6 +37,7 @@ if __package__:
         RELATIONSHIP_COLUMNS, prepare_cv_groups, synthetic_rows, validate_cv_groups,
     )
 else:  # Direct script entry: src/ is placed on sys.path.
+    from prediction_protocol import training_prediction
     from fit_policy import fit_weights
     from member_augmentation import validate_member_augmentation
     from cv_core import (
@@ -892,6 +894,9 @@ def main(argv=None):
         if augmentation_external is None:
             augmentation_external = read_dataframe(cfg['data']['test_files'])
 
+    prediction = training_prediction(feature_cols, [
+        *train_files, *augmentation_files, *member_input_files,
+        *(cfg["data"].get("test_files") or [])])
     oof, fold_metrics, model_paths, oof_folds = assemble_oof(
         df, X, y, groups, cfg, feature_cols, model_prefix,
         return_fold_ids=True, predefined_fold_ids=predefined_fold_ids,
@@ -1036,6 +1041,7 @@ def main(argv=None):
     })
     train_missingness = _missingness_audit(df, feature_cols, target_col)
     summary["experiment"] = {
+        "prediction": prediction,
         "feature_arm": cfg["data"].get("feature_arm"),
         "cohort": train_cohort_audit["name"],
         "drop_features": list(cfg["data"].get("drop_features") or []),

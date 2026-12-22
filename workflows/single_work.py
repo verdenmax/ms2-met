@@ -1006,7 +1006,8 @@ def single_pair_work(
     features["heavy_out_of_range"] = 0 if heavy_in_raw else 1
 
     if speclib_enabled:
-        from workflows.pred_integrate import (compute_speclib_i1,
+        from workflows.prediction_config import y1_policy
+        from workflows.pred_integrate import (apply_y1_policy, compute_speclib_i1,
                                               compute_speclib_i2_i3_j2,
                                               compute_speclib_adaptive,
                                               compute_speclib_coelut)
@@ -1018,6 +1019,8 @@ def single_pair_work(
                                  ConfigKeys.PRED_SIGNAL_ALPHA, fallback=0.2)
                  if config.has_section(ConfigKeys.SPECLIB) else 0.2)
         features["has_lib_pred"] = 1 if pred_frags else 0
+        speclib_frag_records, pred_frags = apply_y1_policy(
+            speclib_frag_records, pred_frags, len(psm._sequence), y1_policy(config))
         features.update(compute_speclib_i1(
             speclib_frag_records, pred_frags, pred_top_k, len(psm._sequence)))
         features.update(compute_speclib_i2_i3_j2(

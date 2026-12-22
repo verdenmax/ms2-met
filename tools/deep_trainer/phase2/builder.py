@@ -37,6 +37,9 @@ from spectrum.psm_info import PSMInfo
 from workflows.flow_utils import get_filename_stem
 from workflows.modified_psm_policy import apply_modified_psm_policy
 from workflows.pred_store import build_pred_store, normalize_key
+from workflows.prediction_config import (PeptDeepSettings, prediction_contract,
+                                         prediction_source, y1_policy)
+from workflows.pred_integrate import predicted_with_y1_policy
 
 from tools.deep_trainer.spec_adapter import prepare_protocol
 
@@ -73,6 +76,10 @@ _EXTRACTOR_IMPLEMENTATION_FILES = (
     "workflows/flow_utils.py",
     "workflows/modified_psm_policy.py",
     "workflows/pred_store.py",
+    "workflows/prediction_config.py",
+    "workflows/pred_integrate.py",
+    "workflows/alphapeptdeep.py",
+    "workflows/alphapeptdeep_worker.py",
     "workflows/q1a_helpers.py",
     "manager/data_manager.py",
     "constant/keys.py",
@@ -185,6 +192,18 @@ def _load_predictions(config: configparser.ConfigParser,
                       psms: list[PSMInfo], enabled: bool):
     if not enabled:
         return None, []
+    source = prediction_source(config)
+    if source == "alphapeptdeep":
+        from workflows.alphapeptdeep import build_alphapeptdeep_store
+
+        contract = prediction_contract(config)
+        settings = PeptDeepSettings.from_config(config)
+        fingerprints = [{"kind": "alphapeptdeep_model", "prediction": contract,
+                         **file_fingerprint(settings.model_zip)}]
+        wanted = {normalize_key(p._sequence, p._modify, p._charge) for p in psms}
+        return build_alphapeptdeep_store(settings, wanted), fingerprints
+    if source == "none" and config.has_option("speclib", "source"):
+        raise ValueError("prediction.include=true conflicts with disabled [speclib] source")
     required = (
         ConfigKeys.SPECLIB_DIR, ConfigKeys.SPECLIB_FASTA,
         ConfigKeys.SPECLIB_MOD,
@@ -532,7 +551,11 @@ def build_signal_dataset(
                     if predictions is not None:
                         record = predictions.get(normalize_key(
                             psm._sequence, psm._modify, psm._charge))
-                        pred_frags = record["frags"] if record else None
+                        if record:
+                            # Phase 2 keeps independent observed traces, with a
+                            # separate optional channel for predicted intensities.
+                            pred_frags = predicted_with_y1_policy(
+                                record["frags"], len(psm._sequence), y1_policy(ini))
                     yield extract_signal_sample(
                         psm, dia, settings, _source_row_metadata(row, psm),
                         labeling=labeling, pred_frags=pred_frags)

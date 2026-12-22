@@ -1,0 +1,5 @@
+# Optional CPU prediction worker. Install in a separate Python 3.11 environment.
+# See docs/alphapeptdeep.md for the PyTorch wheel and model archive.
+peptdeep[stable]==1.5.1
+alphabase==1.11.0
+alpharaw==0.7.1

@@ -28,6 +28,7 @@ from spectrum.labeling import HeavyType, canonical_labeling_name
 from spectrum.psm_dataset_manifest import validate_manifest
 from workflows.feature_postfilter import filter_heavy_out_of_range
 from workflows.modified_psm_policy import apply_modified_psm_policy
+from workflows.prediction_config import PeptDeepSettings, prediction_contract
 from manager.light_result_manager import LightResultManager
 from spectrum.psm_info import PSMInfo
 
@@ -214,28 +215,35 @@ class PairFlow:
         return tasks, n_skipped
 
     def _build_pred_store(self):
-        """[speclib] speclib_dir 配置了 → 一遍流式扫库建 PredStore；否则 None。"""
-        if not self._config.has_option(ConfigKeys.SPECLIB, ConfigKeys.SPECLIB_DIR):
+        """Build one precursor lookup before scheduling any PSM workers."""
+        source = prediction_contract(self._config)["source"]
+        if source == "none":
             return None
+        from workflows.pred_store import build_pred_store, normalize_key
+        wanted = {normalize_key(p._sequence, p._modify, p._charge)
+                  for p in self._light_result.psm_info}
+        if source == "alphapeptdeep":
+            from workflows.alphapeptdeep import build_alphapeptdeep_store
+            return build_alphapeptdeep_store(PeptDeepSettings.from_config(self._config), wanted)
+
         speclib_dir = os.path.expanduser(
             self._config[ConfigKeys.SPECLIB][ConfigKeys.SPECLIB_DIR].strip())
-        if not speclib_dir:
-            return None
         from spectrum.speclib import SpecLib
-        from workflows.pred_store import build_pred_store, normalize_key
         fasta = os.path.expanduser(
             self._config[ConfigKeys.SPECLIB][ConfigKeys.SPECLIB_FASTA])
         mod = os.path.expanduser(
             self._config[ConfigKeys.SPECLIB][ConfigKeys.SPECLIB_MOD])
         lib = SpecLib.open_dir(speclib_dir, fasta_path=fasta, mod_path=mod)
-        wanted = {normalize_key(p._sequence, p._modify, p._charge)
-                  for p in self._light_result.psm_info}
         logging.info("speclib: 扫库建 PredStore（wanted=%d）...", len(wanted))
         store = build_pred_store(lib, wanted)
         logging.info("speclib: PredStore hit=%d miss=%d", store.n_hit, store.n_miss)
         return store
 
     def distribute(self):
+        feature_type = self._config.getint(
+            ConfigKeys.GENERAL, ConfigKeys.FEATURE_TYPE, fallback=0)
+        contract = prediction_contract(self._config)
+        pred_store = self._build_pred_store() if feature_type == 0 else None
         # 处理每一个任务
         # 对于每一个文件，需要传递给他一个质谱数据、一个输入数据、config
         raw_file_nums = self._config.getint(
@@ -273,13 +281,7 @@ class PairFlow:
 
         tasks = []
 
-        # 生成特征的模式,详细定义看 config 文件
-        feature_type = self._config.getint(
-            ConfigKeys.GENERAL, ConfigKeys.FEATURE_TYPE, fallback=0)
-
         # raw_title 不在配置 raw 文件中的 PSM 跳过并计数（而非裸 KeyError 中断）
-        pred_store = (self._build_pred_store()   # only feature_type=0 consumes it
-                      if feature_type == 0 else None)
         tasks, n_skipped_unknown_raw = self._build_raw_tasks(
             psm_groups, name_to_shared, feature_type, pred_store=pred_store)
         if n_skipped_unknown_raw:
@@ -388,6 +390,7 @@ class PairFlow:
         # are durable. Per-item errors and unknown raws are failures too, not
         # ordinary heavy-out-of-range filtering.
         self._publish_results(ans_df, result_file, {
+            'prediction': contract if feature_type == 0 else {'source': 'none'},
             'n_scheduled': len(tasks),
             'n_accounted': n_total_attempted,
             'n_successful_before_postfilter': len(ans),
@@ -476,6 +479,7 @@ class PairFlow:
 
     def run(self) -> None:
         logging.info(f"运行任务 {self.workname}")
+        prediction_contract(self._config)
 
         # Validate chemistry before loading large raw/search artifacts and
         # canonicalize the value inherited by worker processes.
