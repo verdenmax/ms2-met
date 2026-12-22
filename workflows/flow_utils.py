@@ -1,5 +1,6 @@
 
 import os
+import json
 import configparser
 import logging
 import traceback
@@ -129,16 +130,23 @@ def process_psm_pair_shared(
     }
 
 
-def _make_result_row_single(psm, features: dict) -> dict:
+def _make_result_row_single(psm, features: dict, *, inference_mode=False) -> dict:
     """Build the result dict for a single-flow PSM.
 
     Maps psm._label_type ("positive"/"negative") to label int (1/0).
     Raises ValueError if _label_type is None — silently writing None
     leads to NaN labels in features.csv that crash LightGBM during
     training (P1-3, Pipeline-I1 in 2026-06-03 deep audit).
+    Explicit inference_mode omits the training label and retains modifications
+    for tracing an identification back to its engine result.
     """
     label_type = psm._label_type
-    if label_type == "positive":
+    if inference_mode:
+        # Search-engine acceptance is not ground truth. Inference CSVs carry
+        # no training labels, even if the source happens to provide them.
+        label = None
+        label_type = "unlabeled"
+    elif label_type == "positive":
         label = 1
     elif label_type == "negative":
         label = 0
@@ -149,7 +157,7 @@ def _make_result_row_single(psm, features: dict) -> dict:
             f"running without positive_species_marker produces None labels "
             f"that crash LightGBM training (P1-3, Pipeline-I1, 2026-06-03 audit)."
         )
-    return {
+    row = {
         "sequence": psm._sequence,
         "charge": psm._charge,
         "precursor_mz": psm._precursor_mz,
@@ -165,6 +173,11 @@ def _make_result_row_single(psm, features: dict) -> dict:
         **_psm_relationship_metadata(psm),
         **features,
     }
+    if inference_mode:
+        row.pop("label", None)
+        row["label_type"] = "unlabeled"
+        row["modifications"] = json.dumps(psm._modify)
+    return row
 
 
 def process_psm_single(
@@ -189,7 +202,8 @@ def process_psm_single(
         speclib_enabled=speclib_enabled,
     )
 
-    return _make_result_row_single(psm1, tot_features)
+    return _make_result_row_single(psm1, tot_features, inference_mode=config.getboolean(
+        "general", "inference_mode", fallback=False))
 
 
 def process_batch_single(shared_path: str, batch_psm_dicts: list, config):
@@ -211,7 +225,8 @@ def process_batch_single(shared_path: str, batch_psm_dicts: list, config):
             features = single_pair_work(
                 psm=psm, dia_data=dia_data, config=config,
                 pred_frags=pred_frags, speclib_enabled=speclib_enabled)
-            results.append(_make_result_row_single(psm, features))
+            results.append(_make_result_row_single(psm, features, inference_mode=config.getboolean(
+                "general", "inference_mode", fallback=False)))
         except Exception:
             logging.error(f"PSM处理失败 seq={psm_dict.get('sequence','?')} "
                           f"charge={psm_dict.get('charge','?')}: "

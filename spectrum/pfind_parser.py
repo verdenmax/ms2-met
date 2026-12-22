@@ -96,7 +96,7 @@ def resolve_pfind_mod_name(name: str) -> int | None:
     return None
 
 
-def parse_pfind_modify(modify_str) -> list[tuple[int, int]]:
+def parse_pfind_modify(modify_str, *, strict=False) -> list[tuple[int, int]]:
     """解析 pfind Modifications 字段。
 
     输入格式（pfind 输出）："3,Carbamidomethyl[C];10,Carbamidomethyl[C];"
@@ -109,9 +109,11 @@ def parse_pfind_modify(modify_str) -> list[tuple[int, int]]:
 
     输出：list of (0-based position, unimod_id)。
 
-    未知修饰会被跳过并 log warning。
+    严格模式拒绝无法解析的修饰，兼容模式保留原有警告。
     """
     if not isinstance(modify_str, str):
+        if strict and pd.notna(modify_str):
+            raise ValueError(f"Invalid pFind modification: {modify_str!r}")
         return []
     if not modify_str.strip():
         return []
@@ -128,11 +130,15 @@ def parse_pfind_modify(modify_str) -> list[tuple[int, int]]:
             pos = int(pos_str.strip()) - 1  # 1-based → 0-based
             name = name.strip()
         except (ValueError, IndexError):
+            if strict:
+                raise ValueError(f"Invalid pFind modification: {entry!r}")
             logging.warning(f"pfind 修饰格式无法解析: '{entry}'")
             continue
 
         unimod_id = resolve_pfind_mod_name(name)
         if unimod_id is None:
+            if strict:
+                raise ValueError(f"Unknown pFind modification: {entry!r}")
             logging.warning(f"pfind 修饰未知，跳过: '{name}'")
             continue
 
@@ -174,6 +180,7 @@ PFIND_DECOY_PREFIX = "REV_"
 def load_pfind_file(
     file_path: str,
     qvalue_threshold: float = 0.01,
+    *, strict_modifications=False,
 ) -> list:
     """加载单个 pfind .qry.res 文件并应用过滤。
 
@@ -234,7 +241,10 @@ def load_pfind_file(
             continue
 
         try:
-            modifications = parse_pfind_modify(row.Modifications)
+            modifications = parse_pfind_modify(row.Modifications, strict=strict_modifications)
+        except ValueError as exc:
+            raise ValueError(f"pFind modification in {row.PeptideSequence!r}: {exc}") from exc
+        try:
             charge = int(row.Charge)
             mhp_value = float(row.MHPlus)
             precursor_mz = mhp_to_mz(mhp_value, charge)
@@ -281,6 +291,7 @@ def load_pfind_file(
 def load_pfind_path(
     path: str,
     qvalue_threshold: float = 0.01,
+    *, strict_modifications=False,
 ) -> list:
     """加载 pfind 路径——目录则扫描所有 .qry.res 文件，单文件则只加载该文件。
 
@@ -303,7 +314,8 @@ def load_pfind_path(
 
     all_psms = []
     for file_path in files:
-        all_psms.extend(load_pfind_file(file_path, qvalue_threshold))
+        all_psms.extend(load_pfind_file(file_path, qvalue_threshold,
+                                         strict_modifications=strict_modifications))
 
     logging.info(f"pfind 路径加载完毕: {path}，共 {len(all_psms)} 条 PSM")
     return all_psms

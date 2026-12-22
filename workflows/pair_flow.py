@@ -17,6 +17,7 @@ from rich.progress import Progress
 import workflows.flow_utils as flow_utils
 import manager.data_manager as data_manager
 
+from artifact_identity import sha256_file
 from workflows.flow_utils import data_to_npz
 from workflows.flow_utils import process_batch_pair_shuffle
 from workflows.flow_utils import process_batch_single, process_batch_pair
@@ -216,7 +217,8 @@ class PairFlow:
 
     def _build_pred_store(self):
         """Build one precursor lookup before scheduling any PSM workers."""
-        source = prediction_contract(self._config)["source"]
+        protocol = prediction_contract(self._config)
+        source = protocol["source"]
         if source == "none":
             return None
         from workflows.pred_store import build_pred_store, normalize_key
@@ -235,7 +237,7 @@ class PairFlow:
             self._config[ConfigKeys.SPECLIB][ConfigKeys.SPECLIB_MOD])
         lib = SpecLib.open_dir(speclib_dir, fasta_path=fasta, mod_path=mod)
         logging.info("speclib: 扫库建 PredStore（wanted=%d）...", len(wanted))
-        store = build_pred_store(lib, wanted)
+        store = build_pred_store(lib, wanted, mod_mapping=protocol["ppred_mod_mapping"])
         logging.info("speclib: PredStore hit=%d miss=%d", store.n_hit, store.n_miss)
         return store
 
@@ -422,6 +424,7 @@ class PairFlow:
                          'cannot be observed after process failure.'}
         temporary = result.with_name(f'.{result.name}.{uuid.uuid4().hex}.tmp')
         frame.to_csv(temporary, sep=',', index=False)
+        audit["csv_sha256"] = sha256_file(temporary)
         os.replace(temporary, result)
         sidecar = result.with_name(result.name + '.extraction_audit.json')
         temporary = sidecar.with_name(f'.{sidecar.name}.{uuid.uuid4().hex}.tmp')
@@ -480,6 +483,12 @@ class PairFlow:
     def run(self) -> None:
         logging.info(f"运行任务 {self.workname}")
         prediction_contract(self._config)
+
+        if self._config.getboolean('general', 'inference_mode', fallback=False):
+            if self._config.getint('general', 'feature_type', fallback=0) != 0:
+                raise ValueError('inference_mode requires feature_type=0')
+            # Keep unavailable heavy channels visible for inference accounting.
+            self._config.set('general', 'filter_heavy_out_of_range', 'false')
 
         # Validate chemistry before loading large raw/search artifacts and
         # canonicalize the value inherited by worker processes.

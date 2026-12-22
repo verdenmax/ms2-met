@@ -41,6 +41,7 @@ class LightResult:
         self,
         light_result_path: str,
         qvalue_threshold: float = 0.01,
+        *, strict_modifications: bool = True,
     ):
         """加载 alphadia precursors.parquet，应用 FDR + decoy 过滤。
 
@@ -105,9 +106,14 @@ class LightResult:
                 n_parse_err += 1
                 continue
 
+            # Fail before the recoverable row parser can discard a modification.
             try:
                 modifications = parse_alphadia_peptide_modify(
-                    row.Mods, row.ModSites)
+                    row.Mods, row.ModSites, strict=strict_modifications)
+            except ValueError as exc:
+                raise ValueError(f"AlphaDIA modification in {row.Sequence!r}, "
+                                 f"sites {row.ModSites!r}: {exc}") from exc
+            try:
                 charge = int(row.Charge)
                 # AlphaDIA report 的 RtObserved 是秒 → 转管线规范的分钟
                 rt_val = rt_sec_to_min(float(row.RtObserved))
@@ -146,6 +152,7 @@ class LightResult:
         self,
         light_result_path: str,
         qvalue_threshold: float = 0.01,
+        *, strict_modifications: bool = True,
     ):
         """加载 DIA-NN report.parquet，应用 FDR + decoy 过滤。
 
@@ -217,14 +224,16 @@ class LightResult:
                 n_decoy += 1
                 continue
 
+            mod_str = str(row.ModifiedSequence)
+            modifications = parse_diann_peptide_modify(mod_str, strict=strict_modifications)
+            stripped = re.sub(r"\(.*?\)", "", mod_str)
+            sequence = stripped
+            if has_stripped and pd.notna(row.StrippedSequence) and row.StrippedSequence:
+                sequence = str(row.StrippedSequence)
+                if strict_modifications and sequence != stripped:
+                    raise ValueError(f"DIA-NN modified sequence {mod_str!r} differs from {sequence!r}")
             try:
                 charge = int(float(row.PrecursorCharge))
-                mod_str = str(row.ModifiedSequence)
-                modifications = parse_diann_peptide_modify(mod_str)
-                if has_stripped and row.StrippedSequence:
-                    sequence = str(row.StrippedSequence)
-                else:
-                    sequence = re.sub(r"\(.*?\)", "", mod_str)
                 # DIA-NN report 的 RT 已是分钟（管线规范单位），直读不换算
                 rt_val = float(row.RT)
                 if not np.isfinite(rt_val):
@@ -262,10 +271,12 @@ class LightResult:
         self,
         light_result_path: str,
         qvalue_threshold: float = 0.01,
+        *, strict_modifications: bool = True,
     ):
         """加载 pfind 搜索结果（.qry.res 单文件或目录）。"""
         self.psm_info = load_pfind_path(
-            light_result_path, qvalue_threshold=qvalue_threshold)
+            light_result_path, qvalue_threshold=qvalue_threshold,
+            strict_modifications=strict_modifications)
         self.peptide_len = len(self.psm_info)
 
     def filtered_by_raw_title(
@@ -278,7 +289,7 @@ class LightResult:
                 if psm._raw_title == raw_title])
 
 
-def parse_diann_peptide_modify(sequence: str):
+def parse_diann_peptide_modify(sequence: str, *, strict=False):
     """ 从DIA-NN 给出的肽段结果中解析出修饰 """
 
     # 修饰的结果，代表(该修饰位置，unimod id)
@@ -289,24 +300,29 @@ def parse_diann_peptide_modify(sequence: str):
     slen = len(sequence)
     while index < slen:
         if sequence[index] == '(':
-            rindex = index
-            while sequence[rindex] != ')':
-                rindex += 1
+            rindex = sequence.find(')', index + 1)
+            if rindex < 0:
+                raise ValueError(f"Unclosed DIA-NN modification in {sequence!r}")
 
-            # 解析出unimod id（容错：缺失 UniMod:\d+ 时跳过，不抛异常）
             group = sequence[index + 1:rindex]
-            match = re.search(r'UniMod:(\d+)', group)
+            match = re.fullmatch(r'UniMod:(\d+)', group)
             if match is None:
+                if strict:
+                    raise ValueError(f"Unknown DIA-NN modification {group!r} in {sequence!r}")
                 logging.warning(
                     f"DIA-NN 非 UniMod 修饰，跳过: '{group}' (in {sequence!r})")
             else:
                 unimod_id = int(match.group(1))
+                if strict and not count_index and unimod_id in (4, 35):
+                    raise ValueError(f"Residue modification lacks a site in {sequence!r}")
                 # count_index 在遇到 '(' 前已把被修饰残基计入，故残基修饰需 -1
                 # 得到 0-based 残基下标；N 端修饰（前导括号，count_index=0）保持 0。
                 modifications.append((max(count_index - 1, 0), unimod_id))
 
             index = rindex
         else:
+            if strict and sequence[index] in ")[]":
+                raise ValueError(f"Malformed DIA-NN modification in {sequence!r}")
             count_index += 1
 
         index += 1
@@ -314,19 +330,29 @@ def parse_diann_peptide_modify(sequence: str):
     return modifications
 
 
-def parse_alphadia_peptide_modify(modify_str: str, site_str: str):
+def parse_alphadia_peptide_modify(modify_str: str, site_str: str, *, strict=False):
     """ 从 Alphadia 给出结果中解析出修饰 """
 
     # 修饰的结果，代表(该修饰位置，unimod id)
     modifications: [(int, int)] = []
 
+    if pd.isna(modify_str):
+        modify_str = ""
+    if pd.isna(site_str):
+        site_str = ""
     if modify_str == "" or site_str == "":
+        if strict and bool(modify_str) != bool(site_str):
+            raise ValueError('alphadia modification/site missing on one side')
         return modifications
 
-    mods_list = modify_str.split(';')
-    mod_sites_list = site_str.split(';')
+    mods_list = str(modify_str).split(';')
+    if isinstance(site_str, (float, np.floating)) and float(site_str).is_integer():
+        site_str = int(site_str)
+    mod_sites_list = str(site_str).split(';')
 
     if len(mods_list) != len(mod_sites_list):
+        if strict:
+            raise ValueError('alphadia modification/site count mismatch')
         logging.warning("修饰数量不匹配")
         return modifications
 
@@ -353,6 +379,8 @@ def parse_alphadia_peptide_modify(modify_str: str, site_str: str):
 
         unimod_id = mod_to_unimod.get(mod_name)
         if unimod_id is None:
+            if strict:
+                raise ValueError(f'Unknown alphadia modification: {mod_name}')
             logging.warning(
                 f"alphadia 修饰未知，跳过: '{mod_name}' (site={site_str})")
             continue
@@ -360,6 +388,8 @@ def parse_alphadia_peptide_modify(modify_str: str, site_str: str):
         try:
             site_index = int(site_str) - 1
         except (ValueError, TypeError):
+            if strict:
+                raise ValueError(f"Invalid AlphaDIA modification site: {site_str!r}")
             logging.warning(
                 f"alphadia 修饰位置无法解析: '{site_str}' (mod={mod_name})")
             continue

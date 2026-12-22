@@ -59,6 +59,23 @@ def _class_counts(df, target_col):
     }
 
 
+def cohort_checks(df, name, *, recorded_rules=None):
+    """Apply identical eligibility predicates without requiring evaluation labels."""
+    name = name or "none"
+    if name not in COHORT_DEFINITIONS:
+        raise ValueError(f"unknown cohort {name!r}")
+    rules = COHORT_DEFINITIONS[name]
+    if recorded_rules is not None and recorded_rules != [
+            {"column": col, "equals": expected} for col, expected in rules]:
+        raise ValueError("Training cohort rules do not match the current cohort definition")
+    missing = [column for column, _ in rules if column not in df]
+    if missing:
+        raise ValueError(f"cohort {name!r} requires missing columns: {missing}")
+    for column, expected in rules:
+        values = pd.to_numeric(df[column], errors="coerce")
+        yield column, expected, values.eq(expected).fillna(False)
+
+
 def apply_training_cohort(df, cohort_name, *, target_col="label"):
     """Filter a frame and return ``(filtered_frame, JSON-safe audit)``.
 
@@ -79,15 +96,9 @@ def apply_training_cohort(df, cohort_name, *, target_col="label"):
         raise ValueError(
             "prediction coverage would filter synthetic training rows; "
             "use evidence_observed or predict all candidates")
-    missing = [column for column, _ in rules if column not in df]
-    if missing:
-        raise ValueError(
-            f"cohort {name!r} requires missing columns: {missing}")
-
     mask = pd.Series(True, index=df.index)
     failed_by_rule = {}
-    for column, expected in rules:
-        passed = pd.to_numeric(df[column], errors="coerce").eq(expected)
+    for column, expected, passed in cohort_checks(df, name):
         failed_by_rule[f"{column} == {expected}"] = int((~passed).sum())
         mask &= passed
 

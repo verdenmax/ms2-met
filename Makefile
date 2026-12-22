@@ -1868,3 +1868,35 @@ silac-test:
 		tests/test_fragment_structure_neg20.py tests/test_fragment_reliability_ablation.py \
 		tests/test_extraction_integrity_resume.py tests/test_extraction_consumer_integrity.py \
 		tests/test_cv_train.py tests/test_cv_training_contracts.py tests/test_cv_core.py
+
+# Frozen model inference on single-engine results; never starts training.
+SCORE_TRAINING_SUMMARY ?=
+SCORE_FEATURES ?=
+SCORE_REPORT ?=
+SCORE_EXTRACTION_CONFIG ?=
+SCORE_OUTPUT_DIR ?= runs/$@
+SCORE_NOMINAL_FDR ?= 0.01
+SCORE_TRUTH_COLUMN ?=
+SCORE_COMMON_ARGS = --training-summary "$(SCORE_TRAINING_SUMMARY)" \
+	--output-dir "$(SCORE_OUTPUT_DIR)" --nominal-fdr "$(SCORE_NOMINAL_FDR)" \
+	$(if $(strip $(SCORE_TRUTH_COLUMN)),--truth-column "$(SCORE_TRUTH_COLUMN)",)
+
+.PHONY: score-identifications score-diann score-pfind score-test
+score-identifications:
+	@test -n "$(SCORE_TRAINING_SUMMARY)" || { echo "[error] set SCORE_TRAINING_SUMMARY to the current CV summary JSON" >&2; exit 1; }
+	@test -n "$(SCORE_FEATURES)" || { echo "[error] set SCORE_FEATURES to a feature CSV" >&2; exit 1; }
+	$(PY) -m tools.score_identifications --features "$(SCORE_FEATURES)" $(SCORE_COMMON_ARGS)
+
+score-diann score-pfind:
+	@test -n "$(SCORE_TRAINING_SUMMARY)" || { echo "[error] set SCORE_TRAINING_SUMMARY to the current CV summary JSON" >&2; exit 1; }
+	@test -n "$(SCORE_REPORT)" || { echo "[error] set SCORE_REPORT to the engine report path" >&2; exit 1; }
+	@test -n "$(SCORE_EXTRACTION_CONFIG)" || { echo "[error] set SCORE_EXTRACTION_CONFIG to the extraction INI" >&2; exit 1; }
+	$(PY) -m tools.score_identifications --engine $(patsubst score-%,%,$@) \
+		--report "$(SCORE_REPORT)" --extraction-config "$(SCORE_EXTRACTION_CONFIG)" $(SCORE_COMMON_ARGS)
+
+score-test:
+	OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 $(PY) -m pytest -q \
+		tests/test_score_identifications.py tests/test_label_derivation.py \
+		tests/test_batch_error_aggregation.py tests/test_rescore_pure.py \
+		tests/test_labeling_end_to_end.py tests/test_extraction_consumer_integrity.py \
+		tests/test_cv_core.py

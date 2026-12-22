@@ -6,6 +6,7 @@ from manager.base_manager import BaseManager
 from spectrum.light_result import LightResult
 
 from constant.keys import ConfigKeys
+from workflows.prediction_config import ppred_mod_mapping, prediction_source
 
 
 class LightResultManager(BaseManager):
@@ -40,23 +41,26 @@ class LightResultManager(BaseManager):
         search_engine_type = self._config[ConfigKeys.INPUT].getint(
             ConfigKeys.SEARCH_ENGINE_TYPE, fallback=1)
 
+        source = prediction_source(self._config)
+        strict = (source == 'alphapeptdeep' or
+                  (source == 'ppred' and ppred_mod_mapping(self._config) == 'unimod'))
         if search_engine_type == 0:
             light_result._load_from_pkl(light_result_path)
         elif search_engine_type == 1:
             qvalue_threshold = self._config[ConfigKeys.INPUT].getfloat(
                 ConfigKeys.PFIND_QVALUE_THRESHOLD, fallback=0.01)
             light_result._load_from_dia_nn_input(
-                light_result_path, qvalue_threshold=qvalue_threshold)
+                light_result_path, qvalue_threshold=qvalue_threshold, strict_modifications=strict)
         elif search_engine_type == 2:
             qvalue_threshold = self._config[ConfigKeys.INPUT].getfloat(
                 ConfigKeys.PFIND_QVALUE_THRESHOLD, fallback=0.01)
             light_result._load_from_alphadia_input(
-                light_result_path, qvalue_threshold=qvalue_threshold)
+                light_result_path, qvalue_threshold=qvalue_threshold, strict_modifications=strict)
         elif search_engine_type == 3:
             qvalue_threshold = self._config[ConfigKeys.INPUT].getfloat(
                 ConfigKeys.PFIND_QVALUE_THRESHOLD, fallback=0.01)
             light_result._load_from_pfind_input(
-                light_result_path, qvalue_threshold=qvalue_threshold)
+                light_result_path, qvalue_threshold=qvalue_threshold, strict_modifications=strict)
         else:
             raise ValueError(
                 f"非法 search_engine_type: {search_engine_type}（仅支持 0/1/2/3）")

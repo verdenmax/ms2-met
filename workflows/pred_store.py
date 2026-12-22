@@ -56,11 +56,22 @@ class PredStore:
     """In-memory {normalize_key -> {'frags': {frag_key: intensity},
     'pred_rt': float}} for the identified peptides only."""
 
-    def __init__(self):
+    def __init__(self, wanted=()):
         self._d = {}
-        self.wanted = set()
-        self.n_hit = 0
-        self.n_miss = 0
+        self.wanted = set(wanted)
+
+    @property
+    def n_hit(self):
+        return len(self._d)
+
+    @property
+    def n_miss(self):
+        return len(self.wanted) - self.n_hit
+
+    def put(self, key, record):
+        if key not in self.wanted:
+            raise ValueError(f"Unrequested precursor: {key}")
+        self._d[key] = record
 
     def get(self, key):
         return self._d.get(key)
@@ -74,33 +85,68 @@ def _frag_map(frag_ions) -> dict:
     return out
 
 
-def build_pred_store(lib, wanted_keys, decode_ms2: str = "objects") -> PredStore:
+def _ppred_ids(lib):
+    # The numeric IDs come from this library's modification.ini, not UniMod.
+    supported = {"Carbamidomethyl[C]": ("C", 4), "Oxidation[M]": ("M", 35)}
+    ids = {}
+    for entry in lib.mods_by_id.values():
+        mod = supported.get(entry.name)
+        if mod is not None:
+            if mod in ids:
+                raise ValueError(f"Ambiguous pPred modification {entry.name}")
+            ids[mod] = entry.mod_id
+    return ids
+
+
+def _library_sites(sequence, mods, ids):
+    sites = []
+    for pos, uid in mods:
+        if not 0 <= pos < len(sequence):
+            return None
+        mid = ids.get((sequence[pos], uid))
+        if mid is None:
+            return None
+        sites.append((pos + 1, mid))
+    return tuple(sorted(sites))
+
+
+def build_pred_store(lib, wanted_keys, decode_ms2: str = "objects", *,
+                     mod_mapping="legacy") -> PredStore:
     """Scan `lib` once; keep predictions only for peptides in `wanted_keys`
     (a set of normalize_key tuples). Memory is O(hits)."""
-    store = PredStore()
-    store.wanted = set(wanted_keys)
+    store = PredStore(wanted_keys)
 
+    if mod_mapping not in {"legacy", "unimod"}:
+        raise ValueError(f"Unknown pPred modification mapping {mod_mapping}")
+    ids = _ppred_ids(lib) if mod_mapping == "unimod" else None
     want_by_id = {}
-    for (seq, norm_mods, chg) in store.wanted:
-        want_by_id.setdefault((seq, norm_mods), set()).add(chg)
+    unsupported = 0
+    for key in store.wanted:
+        seq, norm_mods, chg = key
+        sites = norm_mods if ids is None else _library_sites(seq, norm_mods, ids)
+        if sites is None:
+            unsupported += 1
+            continue
+        want_by_id.setdefault((seq, sites), {})[chg] = key
+    if unsupported:
+        logger.warning("pPred: %d precursors have unsupported modification sites or IDs",
+                       unsupported)
 
     for pep in lib.iter_peptides(decode_ms2=decode_ms2):
         pid = (pep.sequence, normalize_mods(pep.mods))
         charges = want_by_id.get(pid)
         if not charges:
             continue
-        for chg in charges:
+        for chg, requested_key in charges.items():
             frags = pep.pred_ms2.get(chg)
             if frags is None:
                 logger.debug("pred_store: %s matched but charge %s missing",
                              pid, chg)
                 continue
-            store._d[(pep.sequence, normalize_mods(pep.mods), chg)] = {
+            store.put(requested_key, {
                 "frags": _frag_map(frags),
                 "pred_rt": float(pep.pred_rt) if pep.pred_rt is not None else float("nan"),
-            }
+            })
 
-    store.n_hit = len(store._d)
-    store.n_miss = len(store.wanted) - store.n_hit
     logger.info("pred_store coverage: hit=%d miss=%d", store.n_hit, store.n_miss)
     return store

@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import sys
 
+CHANNELS = (("b", 1), ("b", 2), ("y", 1), ("y", 2))
+
 # Version and weights exercised with the HeLa comparisons. The worker checks both
 # before constructing ModelManager, which otherwise may download weights.
 VERSION = "1.5.1"
@@ -28,6 +30,14 @@ def prediction_source(config):
     if source not in ("alphapeptdeep", "ppred", "none"):
         raise ValueError("[speclib] source must be alphapeptdeep, ppred or none")
     return source
+
+
+def ppred_mod_mapping(config):
+    """Old INIs use the original lookup so frozen pPred models remain reproducible."""
+    mode = config.get("speclib", "ppred_mod_mapping", fallback="legacy").strip().lower()
+    if mode not in {"legacy", "unimod"}:
+        raise ValueError("[speclib] ppred_mod_mapping must be legacy or unimod")
+    return mode
 
 
 def y1_policy(config):
@@ -73,8 +83,40 @@ class PeptDeepSettings:
     def identity(self):
         return dict(source="alphapeptdeep", peptdeep=VERSION, model="generic",
                     weights_sha256=MODEL_SHA256, instrument=self.instrument, nce=self.nce,
-                    fragmentation="HCD", channels=["b_z1", "b_z2", "y_z1", "y_z2"],
+                    fragmentation="HCD", channels=[f"{kind}_z{z}" for kind, z in CHANNELS],
                     encoding="unimod_c4_m35_positive_charge_mask_v1")
+
+
+def prediction_options(config):
+    """Read options only on active prediction paths, before slicing any peaks."""
+    top_k = config.getint("speclib", "pred_top_k", fallback=6)
+    alpha = config.getfloat("speclib", "pred_signal_alpha", fallback=.2)
+    floor = config.getfloat("speclib", "pred_presence_floor", fallback=0.)
+    if top_k <= 0:
+        raise ValueError("[speclib] pred_top_k must be positive")
+    for name, value in (("pred_signal_alpha", alpha), ("pred_presence_floor", floor)):
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"[speclib] {name} must be finite and non-negative")
+    return dict(y1_policy=y1_policy(config), pred_top_k=top_k,
+                pred_signal_alpha=alpha, pred_presence_floor=floor)
+
+
+def extraction_settings(config):
+    """Settings affecting observed evidence, independent of the raw MS2 cache."""
+    from manager.data_manager import DataManager
+    from spectrum.labeling import canonical_labeling_name, parse_heavy_type
+
+    labeling = parse_heavy_type(config.get("general", "labeling", fallback="silac"))
+    ppm = config.getfloat("general", "mass_tol_ppm", fallback=10.)
+    cycles = config.getint("general", "xic_cycle_window", fallback=6)
+    centroid, threshold = DataManager(config).get_centroid_params()
+    if not math.isfinite(ppm) or ppm <= 0 or cycles < 0:
+        raise ValueError("Invalid mass_tol_ppm or xic_cycle_window")
+    if not math.isfinite(threshold) or threshold < 0:
+        raise ValueError("Invalid centroid_rel_threshold")
+    return dict(labeling=canonical_labeling_name(labeling), mass_tol_ppm=ppm,
+                xic_cycle_window=cycles, centroid_enabled=centroid,
+                centroid_rel_threshold=threshold)
 
 
 def prediction_contract(config):
@@ -89,9 +131,6 @@ def prediction_contract(config):
     else:
         if not config.get("speclib", "speclib_dir", fallback="").strip():
             raise ValueError("source=ppred requires [speclib] speclib_dir")
-        contract = {"source": source}
-    contract.update(y1_policy=y1_policy(config),
-                    pred_top_k=config.getint("speclib", "pred_top_k", fallback=6),
-                    pred_signal_alpha=config.getfloat("speclib", "pred_signal_alpha", fallback=.2),
-                    pred_presence_floor=config.getfloat("speclib", "pred_presence_floor", fallback=0.))
+        contract = {"source": source, "ppred_mod_mapping": ppred_mod_mapping(config)}
+    contract.update(prediction_options(config), extraction=extraction_settings(config))
     return contract

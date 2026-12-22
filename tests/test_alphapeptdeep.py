@@ -214,7 +214,9 @@ def test_prediction_dependent_models_require_matching_settings(config, tmp_path)
     col = ["spec_pattern_SA"]
     a, b = tmp_path/"a.csv", tmp_path/"b.csv"
     protocol = prediction_contract(config)
-    Path(str(a)+".extraction_audit.json").write_text(json.dumps({"prediction": protocol}))
+    a.write_text("spec_pattern_SA\n0.5\n")
+    Path(str(a)+".extraction_audit.json").write_text(json.dumps({
+        "prediction": protocol, "csv_sha256": hashlib.sha256(a.read_bytes()).hexdigest()}))
     assert training_prediction(col,[a]) == protocol
     with pytest.raises(ValueError, match="Prediction settings"):
         training_prediction(col,[a,b])
@@ -224,19 +226,22 @@ def test_prediction_dependent_models_require_matching_settings(config, tmp_path)
         check_prediction(["b_count"], protocol, changed)
     with pytest.raises(ValueError, match="Prediction settings"):
         check_prediction(col, None, protocol)
-    check_prediction(col, None, {"source": "ppred", "y1_policy": "keep"})
+    with pytest.raises(ValueError, match="Prediction settings"):
+        check_prediction(col, None, {"source": "ppred", "y1_policy": "keep"})
 
 
-def test_cv_records_prediction_metadata(config, tmp_path):
+def test_cv_to_unlabeled_scoring_checks_prediction_metadata(config, tmp_path):
     pytest.importorskip("lightgbm")
     import yaml
     from tests.test_cv_train import _toy_cfg, _toy_df
     from tools.spec_trainer.src import cv_train
+    from tools import score_identifications
 
     protocol = prediction_contract(config)
     train = tmp_path / "train.csv"
     _toy_df().rename(columns={"all_p75": "spec_pattern_SA"}).to_csv(train, index=False)
-    audit = json.dumps({"prediction": protocol})
+    audit = json.dumps({"prediction": protocol,
+                        "csv_sha256": hashlib.sha256(train.read_bytes()).hexdigest()})
     Path(str(train) + ".extraction_audit.json").write_text(audit)
     cfg = _toy_cfg(tmp_path)
     cfg["data"].update(train_files=[str(train)], feature_cols=["spec_pattern_SA"])
@@ -247,7 +252,16 @@ def test_cv_records_prediction_metadata(config, tmp_path):
                              "--logpath", str(tmp_path / "train.log")])
     assert summary["experiment"]["prediction"] == protocol
 
-    check_prediction(["spec_pattern_SA"], summary["experiment"]["prediction"], protocol)
+    data = tmp_path / "unknown.csv"
+    pd.DataFrame({"spec_pattern_SA": [.7], "q_value": [.001]}).to_csv(data, index=False)
+    metadata = Path(str(data) + ".extraction_audit.json")
+    digest = hashlib.sha256(data.read_bytes()).hexdigest()
+    metadata.write_text(json.dumps({"prediction": protocol, "csv_sha256": digest}))
+    args = ["--features", str(data), "--training-summary", cfg["output"]["result_path"],
+            "--output-dir", str(tmp_path / "out")]
+    assert score_identifications.main(args) == 0
+    scored = pd.read_csv(tmp_path / "out/scored_identifications.csv")
+    assert scored.score_status.tolist() == ["scored"] and "label" not in scored
+    metadata.write_text(json.dumps({"prediction": dict(protocol, y1_policy="keep"), "csv_sha256": digest}))
     with pytest.raises(ValueError, match="Prediction settings"):
-        check_prediction(["spec_pattern_SA"], summary["experiment"]["prediction"],
-                         dict(protocol, y1_policy="keep"))
+        score_identifications.main([*args[:-1], str(tmp_path / "mismatch")])

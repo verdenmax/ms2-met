@@ -773,9 +773,6 @@ def single_pair_work(
 
     ion_data = []  # 存储每个离子的完整数据
     speclib_frag_records = []
-    pred_top_k = (config.getint(ConfigKeys.SPECLIB, ConfigKeys.PRED_TOP_K,
-                                fallback=6)
-                  if config.has_section(ConfigKeys.SPECLIB) else 6)
     # 枚举所有的信息
     for fragment_index, (ions_type, ions_num, light_mass, heavy_mass) in enumerate(fragment_ions):
 
@@ -1006,21 +1003,18 @@ def single_pair_work(
     features["heavy_out_of_range"] = 0 if heavy_in_raw else 1
 
     if speclib_enabled:
-        from workflows.prediction_config import y1_policy
+        from workflows.prediction_config import prediction_options
         from workflows.pred_integrate import (apply_y1_policy, compute_speclib_i1,
                                               compute_speclib_i2_i3_j2,
                                               compute_speclib_adaptive,
                                               compute_speclib_coelut)
-        presence_floor = (config.getfloat(ConfigKeys.SPECLIB,
-                                          ConfigKeys.PRED_PRESENCE_FLOOR,
-                                          fallback=0.0)
-                          if config.has_section(ConfigKeys.SPECLIB) else 0.0)
-        alpha = (config.getfloat(ConfigKeys.SPECLIB,
-                                 ConfigKeys.PRED_SIGNAL_ALPHA, fallback=0.2)
-                 if config.has_section(ConfigKeys.SPECLIB) else 0.2)
+        options = prediction_options(config)
+        pred_top_k = options["pred_top_k"]
+        presence_floor = options["pred_presence_floor"]
+        alpha = options["pred_signal_alpha"]
         features["has_lib_pred"] = 1 if pred_frags else 0
         speclib_frag_records, pred_frags = apply_y1_policy(
-            speclib_frag_records, pred_frags, len(psm._sequence), y1_policy(config))
+            speclib_frag_records, pred_frags, len(psm._sequence), options["y1_policy"])
         features.update(compute_speclib_i1(
             speclib_frag_records, pred_frags, pred_top_k, len(psm._sequence)))
         features.update(compute_speclib_i2_i3_j2(

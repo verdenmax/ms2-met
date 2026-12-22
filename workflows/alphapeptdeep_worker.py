@@ -23,6 +23,8 @@ def precursor_table(keys, instrument, nce):
             if not name:
                 raise ValueError(f"Unsupported modification UniMod:{uid} at zero-based "
                                  f"site {pos} of {sequence} for AlphaPeptDeep")
+            if str(pos + 1) in sites:
+                raise ValueError(f"Duplicate modification site {pos} of {sequence}")
             labels.append(name)
             sites.append(str(pos + 1))
         rows.append((index, sequence, charge, ";".join(labels), ";".join(sites)))

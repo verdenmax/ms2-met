@@ -894,9 +894,10 @@ def main(argv=None):
         if augmentation_external is None:
             augmentation_external = read_dataframe(cfg['data']['test_files'])
 
-    prediction = training_prediction(feature_cols, [
-        *train_files, *augmentation_files, *member_input_files,
-        *(cfg["data"].get("test_files") or [])])
+    prediction = training_prediction(
+        feature_cols, [*train_files, *augmentation_files, *member_input_files],
+        test_files=cfg["data"].get("test_files") or [],
+        legacy_ini=cfg["data"].get("legacy_ppred_ini"))
     oof, fold_metrics, model_paths, oof_folds = assemble_oof(
         df, X, y, groups, cfg, feature_cols, model_prefix,
         return_fold_ids=True, predefined_fold_ids=predefined_fold_ids,

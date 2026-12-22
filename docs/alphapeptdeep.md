@@ -52,11 +52,24 @@ export MS2_MET_APD_PYTHON="$HOME/.venvs/ms2-apd/bin/python"
 
 1. 主程序在分发 XIC 任务前，按肽段、定位修饰和前体电荷去重。独立 CPU 进程仅预测未缓存的前体，保存 b/y 离子 1+、2+ 的完整强度。模型、仪器、NCE 或编码方式变化会使用不同的 SQLite 缓存。修改 y1 策略或 Top K 可复用缓存，仍需重算特征。
 2. 在日志查看缓存命中和新增预测数。特征表中的 `has_lib_pred` 表示预测覆盖。请将 CSV 和同名的 `.extraction_audit.json` 一起保留。其中的 `prediction` 记录实际参数。使用预测列的 CV 训练会检查输入是否一致，并把设置写入训练摘要的 `experiment.prediction`。
-3. 对无标签样本打分时，采用与训练一致的预测来源、仪器、NCE、y1 和峰筛选设置。切换到 AlphaPeptDeep 后，使用预测列的旧 pPred 分类器需要在已有参考数据上重新训练并校准。请勿沿用不匹配的阈值。只使用独立实测特征的模型不受此项检查影响。
+3. 使用 [无标签打分入口](identification-scoring.md) 时，采用与训练一致的预测来源、仪器、NCE、y1 和峰筛选设置。切换到 AlphaPeptDeep 后，使用预测列的旧 pPred 分类器需要在已有参考数据上重新训练并校准。程序不会自动替换分类器或沿用不匹配的阈值。只使用独立实测特征的模型不受此项检查影响。
 4. 新批次生成预测无需正确性标签或参考谱库。计算轻重标实测特征仍需配对实验数据。无标签批次可以检查覆盖率和缺失率，无法据此确认实际误报率或错误检出率。
 
 Phase 2 的可选预测通道还需启用 `prediction.include`，其独立实测通道保留原值。
 
+## pPred 修饰匹配
+
+示例 INI 将 `ppred_mod_mapping` 设为 `unimod`。选择 pPred 后，程序把鉴定结果的零基位点转换为库中的一基位点，并从当前库的 `modification.ini` 按名称读取 Carbamidomethyl[C] 和 Oxidation[M] 的实际编号。无法映射的修饰记为未命中，绝不退回未修饰肽。该选项不影响 AlphaPeptDeep 和关闭预测的模式。
+
+复现旧结果时使用 `ppred_mod_mapping = legacy`。未写该选项的历史 INI 继续使用原始键。两种模式的特征覆盖可能不同，程序会拒绝将一种模式的分类器用于另一种模式。
+
+## 配套校验与旧数据
+
+- 默认要求含预测特征的训练、增广、外部测试和打分 CSV 都保留同名审计文件。审计保存 CSV 的 SHA-256、预测设置、标记方式、质量误差、XIC 窗口及质心化设置。文件内容变动后需重新提取或通过配套导出脚本生成新的审计。训练配置只从训练输入确定，测试数据仅用于校验。
+- 只有确认历史数据来自原 pPred 且保留 y1 时，才可为没有预测记录的旧输入显式声明原始提取 INI。在训练 YAML 的 `data.legacy_ppred_ini` 中填写路径，打分用 `--legacy-ppred-ini /path/to/original.ini`。已有的冲突记录不会被覆盖。缺少摘要或提取参数的早期 AlphaPeptDeep 试跑表应重新提取并训练。
+- 打分复用训练摘要中的样本资格规则。`evidence_common` 要求预测命中，`evidence_observed` 不要求预测命中。未满足条件的行保留在表内，`score_status` 标明原因，分数和投票为空。必需的资格列缺失或规则与训练记录不符时停止。
+- `pred_top_k` 必须是正整数。信号系数和存在阈值必须是有限的非负数。关闭预测时忽略这三个参数。AlphaPeptDeep 入口会拒绝无法解析的 DIA-NN、AlphaDIA 和 pFind 修饰。已转换的 JSON 需要上游保留原始修饰信息。
+
 ## 复核接入结果
 
-执行 `python -m pytest -q tests/test_alphapeptdeep.py` 可以在没有权重的环境测试参数解析、切点和修饰映射、缓存、y1 处理以及训练和预测参数的一致性。训练测试需要 LightGBM。
+执行 `python -m pytest -q tests/test_alphapeptdeep.py` 可以在没有权重的环境测试参数解析、切点和修饰映射、缓存、y1 处理以及训练和打分的一致性。端到端训练测试需要 LightGBM。

@@ -37,7 +37,7 @@ from spectrum.psm_info import PSMInfo
 from workflows.flow_utils import get_filename_stem
 from workflows.modified_psm_policy import apply_modified_psm_policy
 from workflows.pred_store import build_pred_store, normalize_key
-from workflows.prediction_config import (PeptDeepSettings, prediction_contract,
+from workflows.prediction_config import (PeptDeepSettings, ppred_mod_mapping, prediction_contract,
                                          prediction_source, y1_policy)
 from workflows.pred_integrate import predicted_with_y1_policy
 
@@ -250,7 +250,7 @@ def _load_predictions(config: configparser.ConfigParser,
         normalize_key(psm._sequence, psm._modify, psm._charge)
         for psm in psms
     }
-    return build_pred_store(library, wanted), fingerprints
+    return build_pred_store(library, wanted, mod_mapping=ppred_mod_mapping(config)), fingerprints
 
 
 def _source_row_metadata(row, psm: PSMInfo) -> dict:

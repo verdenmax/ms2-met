@@ -12,9 +12,7 @@ import numpy as np
 
 from artifact_identity import sha256_file
 from workflows.pred_store import PredStore
-from workflows.prediction_config import MODEL_SHA256, WORKER
-
-CHANNELS = (("b", 1), ("b", 2), ("y", 1), ("y", 2))
+from workflows.prediction_config import CHANNELS, MODEL_SHA256, WORKER
 
 
 def _infer(settings, keys):
@@ -36,7 +34,7 @@ def _infer(settings, keys):
 
 def _record(key, block):
     sequence, _, charge = key
-    if (block.shape != (len(sequence) - 1, 4) or not np.isfinite(block).all()
+    if (block.shape != (len(sequence) - 1, len(CHANNELS)) or not np.isfinite(block).all()
             or (block < 0).any()):
         raise ValueError(f"Invalid AlphaPeptDeep intensities for {key}")
     # Zero is unpredicted in the sparse store, including for unexpected-heavy features.
@@ -51,8 +49,7 @@ def _record(key, block):
 
 def build_alphapeptdeep_store(settings, wanted):
     """Cache full four-channel blocks, independent of downstream y1 and top-K."""
-    store = PredStore()
-    store.wanted = set(wanted)
+    store = PredStore(wanted)
     if not settings.model_zip.is_file():
         raise FileNotFoundError(f"Missing AlphaPeptDeep model: {settings.model_zip}. "
                                 "Install pretrained_models_v3.zip or set [alphapeptdeep] model_zip")
@@ -74,22 +71,21 @@ def build_alphapeptdeep_store(settings, wanted):
             blob, digest = saved
             if hashlib.sha256(encoded.encode() + blob).hexdigest() != digest:
                 raise ValueError(f"Corrupt AlphaPeptDeep cache record in {cache} for {key}")
-            store._d[key] = _record(key, np.frombuffer(blob, dtype="<f4").reshape(-1, 4))
+            store.put(key, _record(key, np.frombuffer(blob, dtype="<f4").reshape(-1, len(CHANNELS))))
         if missing:
             values = _infer(settings, missing)
-            if values.shape != (sum(len(k[0]) - 1 for k in missing), 4):
+            if values.shape != (sum(len(k[0]) - 1 for k in missing), len(CHANNELS)):
                 raise ValueError("Incorrect AlphaPeptDeep output shape")
             offset = 0
             with db:
                 for key in missing:
                     stop = offset + len(key[0]) - 1
                     block = values[offset:stop].astype("<f4", copy=False)
-                    store._d[key] = _record(key, block)
+                    store.put(key, _record(key, block))
                     encoded, blob = json.dumps(key), block.tobytes()
                     digest = hashlib.sha256(encoded.encode() + blob).hexdigest()
                     db.execute("INSERT OR IGNORE INTO spectra VALUES (?,?,?)", (encoded, blob, digest))
                     offset = stop
-    store.n_hit = len(store._d)
     logging.info("AlphaPeptDeep %s NCE %g: %d cached, %d newly predicted",
                  settings.instrument, settings.nce, store.n_hit - len(missing), len(missing))
     return store
